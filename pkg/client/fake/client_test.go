@@ -2934,6 +2934,11 @@ var _ = Describe("Fake client", func() {
 			dep.Spec.Replicas = new(int32(2))
 			return dep, cl.Patch(ctx, dep, client.MergeFrom(original))
 		}),
+		Entry("delete with ReturnRemainingObject of an object held by finalizers", func(ctx SpecContext) (*appsv1.Deployment, error) {
+			dep.Finalizers = []string{"example.com/hold"}
+			cl = NewClientBuilder().WithObjects(dep).Build()
+			return dep, cl.Delete(ctx, dep, client.ReturnRemainingObject)
+		}),
 		Entry("Create through Apply", func(ctx SpecContext) (*appsv1.Deployment, error) {
 			ac := appsv1applyconfigurations.Deployment(dep.Name, dep.Namespace).
 				WithSpec(appsv1applyconfigurations.DeploymentSpec().WithReplicas(2))
@@ -2975,6 +2980,15 @@ var _ = Describe("Fake client", func() {
 			return deploymentFromApplyConfiguration(ac), nil
 		}),
 	)
+
+	It("should leave obj unchanged on Delete without ReturnRemainingObject", func(ctx SpecContext) {
+		dep.Finalizers = []string{"example.com/hold"}
+		cl := NewClientBuilder().WithObjects(dep).Build()
+		before := dep.DeepCopy()
+
+		Expect(cl.Delete(ctx, dep)).To(Succeed())
+		Expect(dep).To(Equal(before))
+	})
 
 	It("supports server-side apply of a client-go resource", func(ctx SpecContext) {
 		cl := NewClientBuilder().Build()

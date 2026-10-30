@@ -223,6 +223,12 @@ var _ = Describe("DeleteOptions", func() {
 		o.ApplyToDelete(newDeleteOpts)
 		Expect(newDeleteOpts).To(Equal(o))
 	})
+	It("Should set ReturnRemainingObject", func() {
+		o := &client.DeleteOptions{ReturnRemainingObject: true}
+		newDeleteOpts := &client.DeleteOptions{}
+		o.ApplyToDelete(newDeleteOpts)
+		Expect(newDeleteOpts).To(Equal(o))
+	})
 	It("Should not set anything", func() {
 		o := &client.DeleteOptions{}
 		newDeleteOpts := &client.DeleteOptions{}

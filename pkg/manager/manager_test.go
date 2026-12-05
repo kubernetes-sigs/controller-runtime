@@ -1421,6 +1421,27 @@ var _ = Describe("manger.Manager", func() {
 				}, 10*time.Second).ShouldNot(Succeed())
 			})
 
+			It("should return the metrics server", func(ctx SpecContext) {
+				m, err := New(cfg, opts)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(m.GetMetricsServer()).To(BeIdenticalTo(srv))
+
+				checker := m.GetMetricsServer().StartedChecker()
+				Expect(checker(nil)).NotTo(Succeed())
+
+				go func() {
+					defer GinkgoRecover()
+					Expect(m.Start(ctx)).NotTo(HaveOccurred())
+				}()
+				Eventually(func() error { return checker(nil) }, 10*time.Second).Should(Succeed())
+			})
+
+			It("should return nil if the metrics server is disabled", func() {
+				m, err := New(cfg, Options{Metrics: metricsserver.Options{BindAddress: "0"}})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(m.GetMetricsServer()).To(BeNil())
+			})
+
 			It("should serve metrics endpoint", func(ctx SpecContext) {
 				m, err := New(cfg, opts)
 				Expect(err).NotTo(HaveOccurred())

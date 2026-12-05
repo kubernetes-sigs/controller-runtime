@@ -131,6 +131,35 @@ var _ = Describe("metrics server certificate watcher", func() {
 	})
 })
 
+var _ = Describe("StartedChecker", func() {
+	DescribeTable("is healthy after the server has been started",
+		func(specCtx SpecContext, opts Options) {
+			ctx, cancel := context.WithCancel(specCtx)
+			defer cancel()
+
+			srv, err := NewServer(opts, nil, nil)
+			Expect(err).NotTo(HaveOccurred())
+			checker := srv.StartedChecker()
+			Expect(checker(nil)).NotTo(Succeed())
+
+			errCh := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				errCh <- srv.Start(ctx)
+			}()
+
+			Eventually(func() error { return checker(nil) }, 5*time.Second).Should(Succeed())
+
+			cancel()
+			Eventually(errCh, 5*time.Second).Should(Receive(BeNil()))
+			Expect(checker(nil)).NotTo(Succeed())
+		},
+		Entry("insecure", Options{BindAddress: "127.0.0.1:0"}),
+		Entry("secure", Options{SecureServing: true, BindAddress: "127.0.0.1:0"}),
+		Entry("unspecified host", Options{BindAddress: ":0"}),
+	)
+})
+
 type fakeCertWatcher struct {
 	startErr error
 }

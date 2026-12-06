@@ -169,10 +169,12 @@ var _ = Describe("CreateOptions", func() {
 		Expect(newCreateOpts).To(Equal(o))
 	})
 	It("Should set Raw", func() {
-		o := &client.CreateOptions{Raw: &metav1.CreateOptions{DryRun: []string{"Bye", "Theodore"}}}
+		dryRun := []string{"Bye", "Theodore"}
+		o := &client.CreateOptions{Raw: &metav1.CreateOptions{DryRun: dryRun}}
 		newCreateOpts := &client.CreateOptions{}
 		o.ApplyToCreate(newCreateOpts)
 		Expect(newCreateOpts).To(Equal(o))
+		Expect(newCreateOpts.AsCreateOptions().DryRun).To(Equal(dryRun))
 	})
 	It("Should not set anything", func() {
 		o := &client.CreateOptions{}
@@ -212,10 +214,17 @@ var _ = Describe("DeleteOptions", func() {
 		Expect(newDeleteOpts).To(Equal(o))
 	})
 	It("Should set Raw", func() {
-		o := &client.DeleteOptions{Raw: &metav1.DeleteOptions{}}
+		raw := &metav1.DeleteOptions{
+			GracePeriodSeconds: new(int64(42)),
+			Preconditions:      metav1.NewUIDPreconditions("uid"),
+			PropagationPolicy:  new(metav1.DeletePropagationBackground),
+			DryRun:             []string{metav1.DryRunAll},
+		}
+		o := &client.DeleteOptions{Raw: raw.DeepCopy()}
 		newDeleteOpts := &client.DeleteOptions{}
 		o.ApplyToDelete(newDeleteOpts)
 		Expect(newDeleteOpts).To(Equal(o))
+		Expect(newDeleteOpts.AsDeleteOptions()).To(Equal(raw))
 	})
 	It("Should set DryRun", func() {
 		o := &client.DeleteOptions{DryRun: []string{"Hello", "Pippa"}}
@@ -245,10 +254,12 @@ var _ = Describe("UpdateOptions", func() {
 		Expect(newUpdateOpts).To(Equal(o))
 	})
 	It("Should set Raw", func() {
-		o := &client.UpdateOptions{Raw: &metav1.UpdateOptions{}}
+		dryRun := []string{metav1.DryRunAll}
+		o := &client.UpdateOptions{Raw: &metav1.UpdateOptions{DryRun: dryRun}}
 		newUpdateOpts := &client.UpdateOptions{}
 		o.ApplyToUpdate(newUpdateOpts)
 		Expect(newUpdateOpts).To(Equal(o))
+		Expect(newUpdateOpts.AsUpdateOptions().DryRun).To(Equal(dryRun))
 	})
 	It("Should not set anything", func() {
 		o := &client.UpdateOptions{}

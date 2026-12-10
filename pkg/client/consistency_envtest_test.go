@@ -27,6 +27,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/cacheapi"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -341,3 +343,102 @@ var _ = Describe("ConsistentClient", func() {
 		})
 	})
 })
+
+var _ = Describe("ConsistentClient cache bypass", func() {
+	var counter atomic.Uint64
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		c      *countingInformerCache
+		cl     client.Client
+	)
+
+	BeforeEach(func(specCtx SpecContext) {
+		// Don't derive from the per-spec context: cancelling it at the end of setup
+		// would stop the cache before the test runs.
+		ctx, cancel = context.WithCancel(context.WithoutCancel(specCtx))
+
+		realCache, err := cache.New(cfg, cache.Options{Scheme: kscheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		// Start the cache without creating any informers. A cache-bypassing
+		// ConfigMap write or read must not trigger an informer creation.
+		c = &countingInformerCache{Cache: realCache}
+		go func() {
+			defer GinkgoRecover()
+			Expect(c.Start(ctx)).To(Succeed())
+		}()
+		Expect(c.WaitForCacheSync(ctx)).To(BeTrue())
+
+		cl, err = client.New(cfg, client.Options{
+			Scheme: kscheme.Scheme,
+			Cache: &client.CacheOptions{
+				Reader:                          c,
+				DisableFor:                      []client.Object{&corev1.ConfigMap{}},
+				EnableReadYourWritesConsistency: new(true),
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	AfterEach(func() {
+		cancel()
+	})
+
+	It("does not request an informer for bypassed ConfigMaps", func() {
+		nsName := fmt.Sprintf("consistency-cache-bypass-%d", counter.Add(1))
+		_, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: nsName},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func(ctx context.Context) {
+			Expect(client.IgnoreNotFound(clientset.CoreV1().Namespaces().Delete(ctx, nsName, metav1.DeleteOptions{}))).To(Succeed())
+		})
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: nsName,
+				Name:      fmt.Sprintf("configmap-%d", counter.Add(1)),
+			},
+			Data: map[string]string{"key": "value"},
+		}
+
+		Expect(cl.Create(ctx, cm)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Create must not request an informer")
+
+		got := &corev1.ConfigMap{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(cm), got)).To(Succeed())
+		Expect(got.Data).To(Equal(map[string]string{"key": "value"}))
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Get must not request an informer")
+
+		list := &corev1.ConfigMapList{}
+		Expect(cl.List(ctx, list, client.InNamespace(nsName))).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "List must not request an informer")
+
+		got.Data["key"] = "updated"
+		Expect(cl.Update(ctx, got)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Update must not request an informer")
+
+		Expect(cl.Delete(ctx, cm)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Delete must not request an informer")
+
+		err = cl.Get(ctx, client.ObjectKeyFromObject(cm), &corev1.ConfigMap{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound after delete, got: %v", err)
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Get after Delete must not request an informer")
+	})
+})
+
+type countingInformerCache struct {
+	cache.Cache
+	getInformerCalls atomic.Int32
+}
+
+var _ client.Reader = &countingInformerCache{}
+var _ cacheapi.Informers = &countingInformerCache{}
+
+func (c *countingInformerCache) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
+	c.getInformerCalls.Add(1)
+	return c.Cache.GetInformer(ctx, obj, opts...)
+}

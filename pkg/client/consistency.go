@@ -73,11 +73,13 @@ func newConsistentClient(
 	upstream consistentClientUpstream,
 	informers cacheapi.Informers,
 	newWriteBarrier func() writebarrier.WriteBarrier,
+	shouldBypassCache func(runtime.Object) (bool, error),
 	log logr.Logger,
 ) *consistentClient {
 	return &consistentClient{
-		upstream:  upstream,
-		informers: informers,
+		upstream:          upstream,
+		informers:         informers,
+		shouldBypassCache: shouldBypassCache,
 		writeBarriers: newThreadSafeMap[gvkAndRepresentation](func() writebarrier.WriteBarriers {
 			return writebarrier.NewWriteBarriers(newWriteBarrier)
 		}),
@@ -90,6 +92,8 @@ func newConsistentClient(
 type consistentClient struct {
 	upstream  consistentClientUpstream
 	informers cacheapi.Informers
+
+	shouldBypassCache func(runtime.Object) (bool, error)
 
 	writeBarriers *threadSafeMap[gvkAndRepresentation, writebarrier.WriteBarriers]
 
@@ -158,6 +162,11 @@ func (c *consistentClient) Get(ctx context.Context, key ObjectKey, obj Object, o
 	if (&GetOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency {
 		return c.upstream.Get(ctx, key, obj, opts...)
 	}
+	if bypassCache, err := c.shouldBypassCache(obj); err != nil {
+		return fmt.Errorf("failed to get GVK for object %T: %w", obj, err)
+	} else if bypassCache {
+		return c.upstream.Get(ctx, key, obj, opts...)
+	}
 
 	start := time.Now()
 	var waitDuration time.Duration
@@ -201,6 +210,11 @@ func (c *consistentClient) Get(ctx context.Context, key ObjectKey, obj Object, o
 
 func (c *consistentClient) List(ctx context.Context, list ObjectList, opts ...ListOption) (err error) {
 	if (&ListOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency {
+		return c.upstream.List(ctx, list, opts...)
+	}
+	if bypassCache, err := c.shouldBypassCache(list); err != nil {
+		return fmt.Errorf("failed to get GVK for list %T: %w", list, err)
+	} else if bypassCache {
 		return c.upstream.List(ctx, list, opts...)
 	}
 
@@ -310,6 +324,7 @@ func writeTargetFor(obj any, scheme *runtime.Scheme) (gvkAndRepresentation, type
 		if err != nil {
 			return gvkAndRepresentation{}, types.NamespacedName{}, nil, nil, fmt.Errorf("failed to create object for GVK %s: %w", gvk, err)
 		}
+		cacheObj.GetObjectKind().SetGroupVersionKind(gvk)
 		clientObj, ok := cacheObj.(Object)
 		if !ok {
 			return gvkAndRepresentation{}, types.NamespacedName{}, nil, nil, fmt.Errorf("object of type %T for GVK %s does not implement client.Object", cacheObj, gvk)
@@ -350,6 +365,14 @@ func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, disabl
 	gvkAndRepresentation, namespacedName, cacheObj, getResourceVersion, err := writeTargetFor(obj, c.upstream.Scheme())
 	if err != nil {
 		return err
+	}
+
+	bypassCache, err := c.shouldBypassCache(cacheObj)
+	if err != nil {
+		return err
+	}
+	if bypassCache {
+		return write()
 	}
 
 	// We don't technically need an informer since the RV is monotonically increasing, but we want to fail
@@ -409,6 +432,14 @@ func (c *consistentClient) Delete(ctx context.Context, obj Object, opts ...Delet
 	gvk, err := apiutil.GVKForObject(obj, c.upstream.Scheme())
 	if err != nil {
 		return fmt.Errorf("failed to get GVK for object %v: %w", obj, err)
+	}
+
+	bypassCache, err := c.shouldBypassCache(obj)
+	if err != nil {
+		return err
+	}
+	if bypassCache {
+		return c.upstream.Delete(ctx, obj, opts...)
 	}
 
 	gvkAndRepresentation := gvkAndRepresentation{gvk: gvk, representation: representationIDForObj(obj)}

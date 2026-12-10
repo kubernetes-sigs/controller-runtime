@@ -284,25 +284,25 @@ func (c *consistentClient) List(ctx context.Context, list ObjectList, opts ...Li
 }
 
 func (c *consistentClient) Create(ctx context.Context, obj Object, opts ...CreateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&CreateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	return c.writeAndRecordRV(ctx, obj, nil, (&CreateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Create(ctx, obj, opts...)
 	})
 }
 
 func (c *consistentClient) Update(ctx context.Context, obj Object, opts ...UpdateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&UpdateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	return c.writeAndRecordRV(ctx, obj, nil, (&UpdateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Update(ctx, obj, opts...)
 	})
 }
 
 func (c *consistentClient) Patch(ctx context.Context, obj Object, patch Patch, opts ...PatchOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&PatchOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	return c.writeAndRecordRV(ctx, obj, nil, (&PatchOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Patch(ctx, obj, patch, opts...)
 	})
 }
 
 func (c *consistentClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...ApplyOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&ApplyOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	return c.writeAndRecordRV(ctx, obj, nil, (&ApplyOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Apply(ctx, obj, opts...)
 	})
 }
@@ -347,7 +347,7 @@ func writeTargetFor(obj any, scheme *runtime.Scheme) (gvkAndRepresentation, type
 		if err != nil {
 			return gvkAndRepresentation{}, types.NamespacedName{}, nil, nil, fmt.Errorf("failed to get GVK for object %T: %w", obj, err)
 		}
-		return gvkAndRepresentation{gvk: gvk, representation: representationIDTyped},
+		return gvkAndRepresentation{gvk: gvk, representation: representationIDForObj(t)},
 			ObjectKeyFromObject(t),
 			t,
 			func() (string, error) { return t.GetResourceVersion(), nil },
@@ -357,7 +357,9 @@ func writeTargetFor(obj any, scheme *runtime.Scheme) (gvkAndRepresentation, type
 	}
 }
 
-func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, disableConsistency bool, write func() error) error {
+// resourceVersionSource overrides where the resource version is read from after the write.
+// Subresource clients may decode the response into a separate body instead of obj.
+func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, resourceVersionSource Object, disableConsistency bool, write func() error) error {
 	if disableConsistency {
 		return write()
 	}
@@ -365,6 +367,9 @@ func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, disabl
 	gvkAndRepresentation, namespacedName, cacheObj, getResourceVersion, err := writeTargetFor(obj, c.upstream.Scheme())
 	if err != nil {
 		return err
+	}
+	if resourceVersionSource != nil {
+		getResourceVersion = func() (string, error) { return resourceVersionSource.GetResourceVersion(), nil }
 	}
 
 	bypassCache, err := c.shouldBypassCache(cacheObj)
@@ -535,7 +540,7 @@ func (c *consistentClient) SubResource(subResource string) SubResourceClient {
 }
 
 type consistentSubResourceClient struct {
-	writeAndRecordRV func(ctx context.Context, obj any, disableConsistency bool, write func() error) error
+	writeAndRecordRV func(ctx context.Context, obj any, resourceVersionSource Object, disableConsistency bool, write func() error) error
 	upstream         SubResourceClient
 }
 
@@ -551,19 +556,30 @@ func (c *consistentSubResourceClient) Create(ctx context.Context, obj, subResour
 }
 
 func (c *consistentSubResourceClient) Update(ctx context.Context, obj Object, opts ...SubResourceUpdateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourceUpdateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	updateOpts := (&SubResourceUpdateOptions{}).ApplyOptions(opts)
+	return c.writeAndRecordRV(ctx, obj, updateOpts.SubResourceBody, updateOpts.DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Update(ctx, obj, opts...)
 	})
 }
 
 func (c *consistentSubResourceClient) Patch(ctx context.Context, obj Object, patch Patch, opts ...SubResourcePatchOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourcePatchOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	patchOpts := (&SubResourcePatchOptions{}).ApplyOptions(opts)
+
+	var resourceVersionSource Object
+	if patchOpts.SubResourceBody != nil {
+		// metadataClient.PatchSubResource decodes the response into obj even when a body is set.
+		if _, isMetadata := obj.(*metav1.PartialObjectMetadata); !isMetadata {
+			resourceVersionSource = patchOpts.SubResourceBody
+		}
+	}
+
+	return c.writeAndRecordRV(ctx, obj, resourceVersionSource, patchOpts.DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Patch(ctx, obj, patch, opts...)
 	})
 }
 
 func (c *consistentSubResourceClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...SubResourceApplyOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourceApplyOptions{}).ApplyOpts(opts).DisableReadYourWritesConsistency, func() error {
+	return c.writeAndRecordRV(ctx, obj, nil, (&SubResourceApplyOptions{}).ApplyOpts(opts).DisableReadYourWritesConsistency, func() error {
 		return c.upstream.Apply(ctx, obj, opts...)
 	})
 }

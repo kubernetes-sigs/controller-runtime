@@ -30,9 +30,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -43,6 +46,54 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/client/internal/writebarrier"
 )
+
+type subResourceBodyRepresentation struct {
+	name      string
+	newObject func(namespace, name string) client.Object
+	newList   func() client.ObjectList
+}
+
+func newSubResourceBodyRepresentations() []subResourceBodyRepresentation {
+	return []subResourceBodyRepresentation{{
+		name: "typed",
+		newObject: func(namespace, name string) client.Object {
+			return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
+		},
+		newList: func() client.ObjectList { return &appsv1.DeploymentList{} },
+	}, {
+		name: "unstructured",
+		newObject: func(namespace, name string) client.Object {
+			obj := &unstructured.Unstructured{}
+			obj.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+			obj.SetNamespace(namespace)
+			obj.SetName(name)
+			return obj
+		},
+		newList: func() client.ObjectList {
+			list := &unstructured.UnstructuredList{}
+			list.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("DeploymentList"))
+			return list
+		},
+	}}
+}
+
+func subResourceBodyReplicas(obj client.Object, field string) (int64, error) {
+	switch obj := obj.(type) {
+	case *appsv1.Deployment:
+		if field == "spec" {
+			return int64(ptr.Deref(obj.Spec.Replicas, 0)), nil
+		}
+		return int64(obj.Status.Replicas), nil
+	case *unstructured.Unstructured:
+		replicas, found, err := unstructured.NestedInt64(obj.Object, field, "replicas")
+		if err != nil || !found {
+			return 0, errors.New("replicas not found")
+		}
+		return replicas, nil
+	default:
+		return 0, errors.New("unsupported object type")
+	}
+}
 
 // TestConsistentFakeClient uses a callback on the start of a write operation
 // to start a read operation, then validates the read operation observes the write.
@@ -144,7 +195,7 @@ func TestConsistentFakeClient(t *testing.T) {
 		d := deployment()
 		scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 8}}
 		g.Expect(c.SubResource("scale").Update(ctx, d, client.WithSubResourceBody(scale))).To(Succeed())
-		return resourceVersion(g, d.GetResourceVersion())
+		return resourceVersion(g, scale.GetResourceVersion())
 	}
 
 	get := func(ctx context.Context, c client.Client, g *WithT, writtenRV <-chan int64) {
@@ -363,6 +414,201 @@ func TestConsistentFakeClient(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestConsistentFakeClientSubResourceBodyResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	const namespace = "default"
+	representations := newSubResourceBodyRepresentations()
+	typed, unstructuredRepresentation := representations[0], representations[1]
+
+	updateScale := func(ctx context.Context, c client.Client, g *WithT, parent client.Object) string {
+		parentRV := parent.GetResourceVersion()
+		scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 8}}
+		g.Expect(c.SubResource("scale").Update(ctx, parent, client.WithSubResourceBody(scale))).To(Succeed())
+		g.Expect(parent.GetResourceVersion()).To(Equal(parentRV))
+		return scale.GetResourceVersion()
+	}
+	patchScale := func(ctx context.Context, c client.Client, g *WithT, parent client.Object) string {
+		parentRV := parent.GetResourceVersion()
+		patch := client.MergeFrom(&autoscalingv1.Scale{})
+		scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 8}}
+		g.Expect(c.SubResource("scale").Patch(ctx, parent, patch, client.WithSubResourceBody(scale))).To(Succeed())
+		g.Expect(parent.GetResourceVersion()).To(Equal(parentRV))
+		return scale.GetResourceVersion()
+	}
+	patchStatus := func(ctx context.Context, c client.Client, g *WithT, parent client.Object) string {
+		parentRV := parent.GetResourceVersion()
+		body := typed.newObject(namespace, "test").(*appsv1.Deployment)
+		patch := client.MergeFrom(body.DeepCopyObject().(client.Object))
+		body.Status.Replicas = 9
+		g.Expect(c.Status().Patch(ctx, parent, patch, client.WithSubResourceBody(body))).To(Succeed())
+		g.Expect(parent.GetResourceVersion()).To(Equal(parentRV))
+		return body.GetResourceVersion()
+	}
+	updateStatus := func(ctx context.Context, c client.Client, g *WithT, parent client.Object) string {
+		parent.(*appsv1.Deployment).Status.Replicas = 6
+		g.Expect(c.Status().Update(ctx, parent)).To(Succeed())
+		return parent.GetResourceVersion()
+	}
+
+	assertObject := func(g *WithT, obj client.Object, writtenRV, field string, expected int64) {
+		g.Expect(obj.GetResourceVersion()).To(Equal(writtenRV))
+		replicas, err := subResourceBodyReplicas(obj, field)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(replicas).To(Equal(expected))
+	}
+	type readFunc func(ctx context.Context, c client.Client, g *WithT, repr subResourceBodyRepresentation, writtenRV, field string, expected int64)
+	get := func(ctx context.Context, c client.Client, g *WithT, repr subResourceBodyRepresentation, writtenRV, field string, expected int64) {
+		start := time.Now()
+		got := repr.newObject(namespace, "test")
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(got), got)).To(Succeed())
+		g.Expect(time.Since(start)).To(Equal(watchDelay), "the read should wait for the cache to observe the body's resource version")
+		assertObject(g, got, writtenRV, field, expected)
+	}
+	list := func(ctx context.Context, c client.Client, g *WithT, repr subResourceBodyRepresentation, writtenRV, field string, expected int64) {
+		start := time.Now()
+		result := repr.newList()
+		g.Expect(c.List(ctx, result, client.InNamespace(namespace))).To(Succeed())
+		g.Expect(time.Since(start)).To(Equal(watchDelay), "the read should wait for the cache to observe the body's resource version")
+		items, err := apimeta.ExtractList(result)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(items).To(HaveLen(1))
+		assertObject(g, items[0].(client.Object), writtenRV, field, expected)
+	}
+
+	testCases := []struct {
+		name           string
+		representation subResourceBodyRepresentation
+		staleParent    bool
+		write          func(ctx context.Context, c client.Client, g *WithT, parent client.Object) string
+		read           readFunc
+		field          string
+		replicas       int64
+	}{
+		{name: "scale Update with empty parent RV then Get", representation: typed, write: updateScale, read: get, field: "spec", replicas: 8},
+		{name: "scale Update with stale parent RV then Get", representation: typed, staleParent: true, write: updateScale, read: get, field: "spec", replicas: 8},
+		{name: "status Patch with body and empty parent RV then Get", representation: typed, write: patchStatus, read: get, field: "status", replicas: 9},
+		{name: "status Patch with body and stale parent RV then Get", representation: typed, staleParent: true, write: patchStatus, read: get, field: "status", replicas: 9},
+		{name: "status Update without body and stale parent RV then Get", representation: typed, staleParent: true, write: updateStatus, read: get, field: "status", replicas: 6},
+		{name: "scale Update with empty parent RV then Get", representation: unstructuredRepresentation, write: updateScale, read: get, field: "spec", replicas: 8},
+		{name: "scale Update with empty parent RV then List", representation: unstructuredRepresentation, write: updateScale, read: list, field: "spec", replicas: 8},
+		{name: "scale Update with stale parent RV then Get", representation: unstructuredRepresentation, staleParent: true, write: updateScale, read: get, field: "spec", replicas: 8},
+		{name: "scale Update with stale parent RV then List", representation: unstructuredRepresentation, staleParent: true, write: updateScale, read: list, field: "spec", replicas: 8},
+		{name: "scale Patch with empty parent RV then Get", representation: unstructuredRepresentation, write: patchScale, read: get, field: "spec", replicas: 8},
+		{name: "scale Patch with empty parent RV then List", representation: unstructuredRepresentation, write: patchScale, read: list, field: "spec", replicas: 8},
+		{name: "scale Patch with stale parent RV then Get", representation: unstructuredRepresentation, staleParent: true, write: patchScale, read: get, field: "spec", replicas: 8},
+		{name: "scale Patch with stale parent RV then List", representation: unstructuredRepresentation, staleParent: true, write: patchScale, read: list, field: "spec", replicas: 8},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.representation.name+"/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+
+				c := newConsistentFakeClient(t, writebarrier.NewWriteBarrier(), typed.newObject(namespace, "test"))
+				synctest.Wait() // wait for cache start to finish
+
+				parent := tc.representation.newObject(namespace, "test")
+				if tc.staleParent {
+					// Observe an older RV so a stale RV source would return without waiting.
+					g.Expect(c.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(Succeed())
+					parent.SetLabels(map[string]string{"observed": "true"})
+					g.Expect(c.Update(ctx, parent)).To(Succeed())
+					time.Sleep(watchDelay)
+					synctest.Wait()
+					g.Expect(c.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(Succeed())
+				}
+
+				writtenRV := tc.write(ctx, c, g, parent)
+				g.Expect(writtenRV).NotTo(BeEmpty())
+				tc.read(ctx, c, g, tc.representation, writtenRV, tc.field, tc.replicas)
+			})
+		})
+	}
+}
+
+func TestConsistentFakeClientMetadataSubResourcePatchResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	const namespace = "default"
+	gvk := appsv1.SchemeGroupVersion.WithKind("Deployment")
+
+	deployment := func() *appsv1.Deployment {
+		return &appsv1.Deployment{
+			Name: "test", Namespace: namespace, UID: "test-uid",
+		}
+	}
+	metadataObject := func() *metav1.PartialObjectMetadata {
+		obj := &metav1.PartialObjectMetadata{}
+		obj.SetGroupVersionKind(gvk)
+		obj.SetNamespace(namespace)
+		obj.SetName("test")
+		return obj
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		fc := newFakeCache()
+		baseClient := fake.NewClientBuilder().
+			WithGlobalResourceVersionCounter().
+			WithObjects(deployment()).
+			WithInterceptorFuncs(fc.interceptorFuncs()).
+			Build()
+		subResource := &metadataPatchSubResourceClient{
+			SubResourceClient: baseClient.SubResource("status"),
+			client:            baseClient,
+		}
+		upstream := &metadataPatchUpstream{
+			fakeConsistentClientUpstream: &fakeConsistentClientUpstream{Client: baseClient},
+			subResource:                  subResource,
+		}
+		shouldBypassCache, err := client.NewCacheBypassFunc(upstream.Scheme(), upstream, nil, false)
+		g.Expect(err).NotTo(HaveOccurred())
+		c := client.NewConsistentClient(
+			upstream,
+			fc,
+			func() writebarrier.WriteBarrier { return writebarrier.NewWriteBarrier() },
+			shouldBypassCache,
+		)
+		synctest.Wait() // wait for cache start to finish
+
+		// Register consistency handlers for both representations and observe an older RV.
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(deployment()), deployment())).To(Succeed())
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(metadataObject()), metadataObject())).To(Succeed())
+		typed := deployment()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(typed), typed)).To(Succeed())
+		typed.SetLabels(map[string]string{"observed": "true"})
+		g.Expect(c.Update(ctx, typed)).To(Succeed())
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		parent := metadataObject()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(Succeed())
+		staleRV := parent.GetResourceVersion()
+		body := metadataObject()
+		body.SetResourceVersion(staleRV)
+
+		patch := client.RawPatch(types.MergePatchType, []byte(`{}`))
+		g.Expect(c.SubResource("status").Patch(ctx, parent, patch, client.WithSubResourceBody(body))).To(Succeed())
+
+		newRV := subResource.lastWrittenRV
+		g.Expect(newRV).NotTo(BeEmpty())
+		g.Expect(newRV).NotTo(Equal(staleRV))
+		g.Expect(parent.GetResourceVersion()).To(Equal(newRV), "the metadata client should write the response into the parent")
+		g.Expect(body.GetResourceVersion()).To(Equal(staleRV), "the metadata client should not write the response into the body")
+
+		start := time.Now()
+		updated := metadataObject()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(updated), updated)).To(Succeed())
+		g.Expect(time.Since(start)).To(Equal(watchDelay), "the read should wait for the cache to observe the parent's resource version")
+		g.Expect(updated.GetResourceVersion()).To(Equal(newRV))
+	})
 }
 
 func TestConsistentFakeClientDisableReadYourWritesConsistency(t *testing.T) {
@@ -778,7 +1024,7 @@ func newConsistentFakeClient(
 		WithInterceptorFuncs(fc.interceptorFuncs()).
 		Build()
 
-	return newConsistentClientForTest(t, upstream, fc, barrier, nil, false)
+	return newConsistentClientForTest(t, upstream, fc, barrier, nil, true)
 }
 
 // newConsistentFakeClientWithCacheOptions returns a consistent client whose
@@ -847,6 +1093,39 @@ func (u *fakeConsistentClientUpstream) DeleteWithResult(ctx context.Context, obj
 	}
 
 	return result, nil
+}
+
+type metadataPatchUpstream struct {
+	*fakeConsistentClientUpstream
+	subResource *metadataPatchSubResourceClient
+}
+
+func (u *metadataPatchUpstream) SubResource(string) client.SubResourceClient {
+	return u.subResource
+}
+
+// metadataPatchSubResourceClient mimics metadataClient.PatchSubResource: the response is
+// decoded into the parent object and the supplied body is left untouched.
+type metadataPatchSubResourceClient struct {
+	client.SubResourceClient
+
+	client        client.Client
+	lastWrittenRV string
+}
+
+func (c *metadataPatchSubResourceClient) Patch(ctx context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+	updated := &appsv1.Deployment{}
+	if err := c.client.Get(ctx, client.ObjectKeyFromObject(obj), updated); err != nil {
+		return err
+	}
+	updated.SetLabels(map[string]string{"patched": "true"})
+	if err := c.client.Update(ctx, updated); err != nil {
+		return err
+	}
+
+	c.lastWrittenRV = updated.GetResourceVersion()
+	obj.SetResourceVersion(c.lastWrittenRV)
+	return nil
 }
 
 // fakeCache delivers events to eventhandlers from a client using interceptorFuncs
@@ -941,17 +1220,53 @@ func (c *fakeCache) interceptorFuncs() interceptor.Funcs {
 			return nil
 		},
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			parentRV := obj.GetResourceVersion()
+			updateOpts := (&client.SubResourceUpdateOptions{}).ApplyOptions(opts)
+			if subResourceName == "scale" && updateOpts.SubResourceBody != nil {
+				// Only the independent body is sent to the scale endpoint, not the parent's RV.
+				obj.SetResourceVersion("")
+			}
 			if err := cl.SubResource(subResourceName).Update(ctx, obj, opts...); err != nil {
 				return err
 			}
-			notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, obj) })
+			eventObj := obj
+			if updateOpts.SubResourceBody != nil {
+				// The real client decodes the response into the body and leaves obj untouched.
+				eventObj = obj.DeepCopyObject().(client.Object)
+				updateOpts.SubResourceBody.SetResourceVersion(eventObj.GetResourceVersion())
+				obj.SetResourceVersion(parentRV)
+			}
+			notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, eventObj) })
 			return nil
 		},
 		SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			parentRV := obj.GetResourceVersion()
+			patchOpts := (&client.SubResourcePatchOptions{}).ApplyOptions(opts)
+			if subResourceName == "scale" && patchOpts.SubResourceBody != nil {
+				// The fake client does not implement scale Patch. Drive its scale Update
+				// implementation to model the API server's response into the independent body.
+				if scale, isScale := patchOpts.SubResourceBody.(*autoscalingv1.Scale); isScale {
+					obj.SetResourceVersion("")
+					if err := cl.SubResource(subResourceName).Update(ctx, obj, client.WithSubResourceBody(scale)); err != nil {
+						return err
+					}
+					eventObj := obj.DeepCopyObject().(client.Object)
+					scale.SetResourceVersion(eventObj.GetResourceVersion())
+					obj.SetResourceVersion(parentRV)
+					notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, eventObj) })
+					return nil
+				}
+			}
 			if err := cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...); err != nil {
 				return err
 			}
-			notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, obj) })
+			eventObj := obj
+			if patchOpts.SubResourceBody != nil {
+				// The real client decodes the response into the body and leaves obj untouched.
+				eventObj = patchOpts.SubResourceBody.DeepCopyObject().(client.Object)
+				obj.SetResourceVersion(parentRV)
+			}
+			notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, eventObj) })
 			return nil
 		},
 		SubResourceApply: func(ctx context.Context, cl client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {

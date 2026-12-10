@@ -24,6 +24,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -343,6 +345,157 @@ var _ = Describe("ConsistentClient", func() {
 			eviction := &policyv1.Eviction{Namespace: pod.Namespace, Name: pod.Name}
 			Expect(cl.SubResource("eviction").Create(ctx, pod, eviction)).To(Succeed())
 		})
+	})
+
+	Describe("SubResource independent body", func() {
+		var (
+			cl     client.Client
+			ctx    context.Context
+			cancel context.CancelFunc
+		)
+
+		BeforeEach(func(specCtx SpecContext) {
+			// NB: Don't derive from the BeforeEach's context, Ginkgo cancels it when the
+			// node returns and it thus would not outlive it, stopping the cache's watches.
+			ctx, cancel = context.WithCancel(context.WithoutCancel(specCtx))
+
+			c, err := cache.New(cfg, cache.Options{Scheme: kscheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = c.GetInformer(ctx, &appsv1.Deployment{})
+			Expect(err).NotTo(HaveOccurred())
+			unstructuredDeployment := &unstructured.Unstructured{}
+			unstructuredDeployment.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+			_, err = c.GetInformer(ctx, unstructuredDeployment)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = c.GetInformer(ctx, &corev1.Namespace{})
+			Expect(err).NotTo(HaveOccurred())
+
+			go func() {
+				defer GinkgoRecover()
+				Expect(c.Start(ctx)).To(Succeed())
+			}()
+			Expect(c.WaitForCacheSync(ctx)).To(BeTrue())
+
+			cl, err = client.New(cfg, client.Options{
+				Scheme: kscheme.Scheme,
+				Cache: &client.CacheOptions{
+					Reader:                          c,
+					Unstructured:                    true,
+					EnableReadYourWritesConsistency: new(true),
+				},
+			})
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		AfterEach(func() {
+			cancel()
+		})
+
+		representations := newSubResourceBodyRepresentations()
+
+		deployment := func(namespace, name string) *appsv1.Deployment {
+			return &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To[int32](1),
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "scale-test"}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "scale-test"}},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "pause", Image: "registry.k8s.io/pause:3.10"}},
+						},
+					},
+				},
+			}
+		}
+
+		type scaleWrite func(ctx context.Context, cl client.Client, parent client.Object) *autoscalingv1.Scale
+		updateScale := func(ctx context.Context, cl client.Client, parent client.Object) *autoscalingv1.Scale {
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 2}}
+			Expect(cl.SubResource("scale").Update(ctx, parent, client.WithSubResourceBody(scale))).To(Succeed())
+			return scale
+		}
+		patchScale := func(ctx context.Context, cl client.Client, parent client.Object) *autoscalingv1.Scale {
+			patch := client.MergeFrom(&autoscalingv1.Scale{})
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 2}}
+			Expect(cl.SubResource("scale").Patch(ctx, parent, patch, client.WithSubResourceBody(scale))).To(Succeed())
+			return scale
+		}
+
+		expectScaled := func(obj client.Object, resourceVersion string) {
+			Expect(obj.GetResourceVersion()).To(Equal(resourceVersion))
+			replicas, err := subResourceBodyReplicas(obj, "spec")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replicas).To(Equal(int64(2)))
+		}
+
+		type scaleRead func(ctx context.Context, cl client.Client, repr subResourceBodyRepresentation, key client.ObjectKey, resourceVersion string)
+		get := func(ctx context.Context, cl client.Client, repr subResourceBodyRepresentation, key client.ObjectKey, resourceVersion string) {
+			got := repr.newObject(key.Namespace, key.Name)
+			Expect(cl.Get(ctx, key, got)).To(Succeed())
+			expectScaled(got, resourceVersion)
+		}
+		list := func(ctx context.Context, cl client.Client, repr subResourceBodyRepresentation, key client.ObjectKey, resourceVersion string) {
+			result := repr.newList()
+			Expect(cl.List(ctx, result, client.InNamespace(key.Namespace))).To(Succeed())
+			items, err := apimeta.ExtractList(result)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(items).To(HaveLen(1))
+			expectScaled(items[0].(client.Object), resourceVersion)
+		}
+		getAndList := func(ctx context.Context, cl client.Client, repr subResourceBodyRepresentation, key client.ObjectKey, resourceVersion string) {
+			get(ctx, cl, repr, key, resourceVersion)
+			list(ctx, cl, repr, key, resourceVersion)
+		}
+
+		DescribeTable("should observe the scale write through the consistent client",
+			func(specCtx SpecContext, repr subResourceBodyRepresentation, staleParent bool, write scaleWrite, read scaleRead) {
+				name := fmt.Sprintf("consistency-scale-%s-%d", repr.name, counter.Add(1))
+				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+				Expect(cl.Create(specCtx, ns)).To(Succeed())
+				DeferCleanup(func(ctx context.Context) {
+					Expect(client.IgnoreNotFound(cl.Delete(ctx, ns))).To(Succeed())
+				})
+
+				dep := deployment(ns.Name, name)
+				Expect(cl.Create(specCtx, dep)).To(Succeed())
+				key := client.ObjectKeyFromObject(dep)
+				DeferCleanup(func(ctx context.Context) {
+					err := clientset.AppsV1().Deployments(ns.Name).Delete(ctx, dep.Name, metav1.DeleteOptions{})
+					Expect(client.IgnoreNotFound(err)).To(Succeed())
+				})
+
+				parent := repr.newObject(ns.Name, name)
+				if staleParent {
+					current := &appsv1.Deployment{}
+					Expect(cl.Get(specCtx, key, current)).To(Succeed())
+					parent.SetResourceVersion(current.GetResourceVersion())
+					staleRV := parent.GetResourceVersion()
+					current.SetLabels(map[string]string{"updated": "true"})
+					Expect(cl.Update(specCtx, current)).To(Succeed())
+					Expect(current.GetResourceVersion()).NotTo(Equal(staleRV))
+				}
+
+				scale := write(specCtx, cl, parent)
+				Expect(scale.GetResourceVersion()).NotTo(BeEmpty())
+				if staleParent {
+					Expect(scale.GetResourceVersion()).NotTo(Equal(parent.GetResourceVersion()))
+				}
+
+				// Reads are served by the cache, so this immediately observes the scale write
+				// only if consistency waited for the RV returned in the independent body.
+				read(specCtx, cl, repr, key, scale.GetResourceVersion())
+			},
+			Entry("typed scale Update with an empty parent RV", representations[0], false, updateScale, get),
+			Entry("typed scale Update with a stale parent RV", representations[0], true, updateScale, get),
+			Entry("typed scale Patch with an empty parent RV", representations[0], false, patchScale, get),
+			Entry("typed scale Patch with a stale parent RV", representations[0], true, patchScale, get),
+			Entry("unstructured scale Update with an empty parent RV", representations[1], false, updateScale, getAndList),
+			Entry("unstructured scale Update with a stale parent RV", representations[1], true, updateScale, getAndList),
+			Entry("unstructured scale Patch with an empty parent RV", representations[1], false, patchScale, getAndList),
+			Entry("unstructured scale Patch with a stale parent RV", representations[1], true, patchScale, getAndList),
+		)
 	})
 })
 

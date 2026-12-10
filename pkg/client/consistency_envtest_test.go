@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,13 +28,16 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	kscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/cacheapi"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -341,3 +345,197 @@ var _ = Describe("ConsistentClient", func() {
 		})
 	})
 })
+
+var _ = Describe("ConsistentClient cache bypass", func() {
+	var counter atomic.Uint64
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		c      *countingInformerCache
+		cl     client.Client
+	)
+
+	BeforeEach(func(specCtx SpecContext) {
+		// Don't derive from the per-spec context: cancelling it at the end of setup
+		// would stop the cache before the test runs.
+		ctx, cancel = context.WithCancel(context.WithoutCancel(specCtx))
+
+		// Start the cache without creating any informers. A cache-bypassing
+		// ConfigMap write or read must not trigger an informer creation.
+		c = startCountingInformerCache(ctx, cache.Options{Scheme: kscheme.Scheme})
+
+		var err error
+		cl, err = client.New(cfg, client.Options{
+			Scheme: kscheme.Scheme,
+			Cache: &client.CacheOptions{
+				Reader:                          c,
+				DisableFor:                      []client.Object{&corev1.ConfigMap{}},
+				EnableReadYourWritesConsistency: new(true),
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	AfterEach(func() {
+		cancel()
+	})
+
+	It("does not request an informer for bypassed ConfigMaps", func() {
+		nsName := createCacheBypassNamespace(ctx, "consistency-cache-bypass", counter.Add(1))
+		cm := newCacheBypassConfigMap(nsName, fmt.Sprintf("configmap-%d", counter.Add(1)), nil)
+
+		Expect(cl.Create(ctx, cm)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Create must not request an informer")
+
+		got := &corev1.ConfigMap{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(cm), got)).To(Succeed())
+		Expect(got.Data).To(Equal(map[string]string{"key": "value"}))
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Get must not request an informer")
+
+		list := &corev1.ConfigMapList{}
+		Expect(cl.List(ctx, list, client.InNamespace(nsName))).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "List must not request an informer")
+
+		got.Data["key"] = "updated"
+		Expect(cl.Update(ctx, got)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Update must not request an informer")
+
+		Expect(cl.Delete(ctx, cm)).To(Succeed())
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Delete must not request an informer")
+
+		err := cl.Get(ctx, client.ObjectKeyFromObject(cm), &corev1.ConfigMap{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound after delete, got: %v", err)
+		Expect(c.getInformerCalls.Load()).To(BeZero(), "Get after Delete must not request an informer")
+	})
+})
+
+var _ = Describe("ConsistentClient cache bypass with a filtered cache", func() {
+	var counter atomic.Uint64
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		c      *countingInformerCache
+		cl     client.Client
+	)
+
+	BeforeEach(func(specCtx SpecContext) {
+		ctx, cancel = context.WithCancel(context.WithoutCancel(specCtx))
+
+		configMapForCache := &unstructured.Unstructured{}
+		configMapForCache.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+		c = startCountingInformerCache(ctx, cache.Options{
+			Scheme: kscheme.Scheme,
+			ByObject: map[client.Object]cache.ByObject{
+				configMapForCache: {
+					Label: labels.SelectorFromSet(labels.Set{"managed": "true"}),
+				},
+			},
+		})
+
+		var err error
+		cl, err = client.New(cfg, client.Options{
+			Scheme: kscheme.Scheme,
+			Cache: &client.CacheOptions{
+				Reader:                          c,
+				Unstructured:                    false,
+				EnableReadYourWritesConsistency: new(true),
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	AfterEach(func() {
+		cancel()
+	})
+
+	It("reads an object excluded by the cache selector directly from the API server", func() {
+		nsName := createCacheBypassNamespace(ctx, "consistency-filtered-cache", counter.Add(1))
+		typedConfigMap := newCacheBypassConfigMap(
+			nsName,
+			fmt.Sprintf("configmap-%d", counter.Add(1)),
+			map[string]string{"managed": "false"},
+		)
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typedConfigMap)
+		Expect(err).NotTo(HaveOccurred())
+		configMap := &unstructured.Unstructured{Object: raw}
+		configMap.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+		DeferCleanup(func(ctx context.Context) {
+			err := clientset.CoreV1().ConfigMaps(nsName).Delete(ctx, configMap.GetName(), metav1.DeleteOptions{})
+			Expect(client.IgnoreNotFound(err)).To(Succeed())
+		})
+
+		// The cache's list/watch selector excludes this object, so a consistency
+		// gate waiting for its resource version would never observe it. Use an
+		// unstructured apply configuration to track the write and reads under
+		// the same representation.
+		Expect(cl.Apply(ctx, client.ApplyConfigurationFromUnstructured(configMap), client.FieldOwner("test"))).To(Succeed())
+
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(configMap.GroupVersionKind())
+		getCtx, getCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer getCancel()
+		Expect(cl.Get(getCtx, client.ObjectKeyFromObject(configMap), got)).To(Succeed())
+		Expect(got.GetName()).To(Equal(configMap.GetName()))
+
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
+		listCtx, listCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer listCancel()
+		Expect(cl.List(listCtx, list, client.InNamespace(nsName))).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+
+		Expect(c.getInformerCalls.Load()).To(BeZero())
+	})
+})
+
+func startCountingInformerCache(ctx context.Context, opts cache.Options) *countingInformerCache {
+	realCache, err := cache.New(cfg, opts)
+	Expect(err).NotTo(HaveOccurred())
+
+	c := &countingInformerCache{Cache: realCache}
+	go func() {
+		defer GinkgoRecover()
+		Expect(c.Start(ctx)).To(Succeed())
+	}()
+	Expect(c.WaitForCacheSync(ctx)).To(BeTrue())
+	return c
+}
+
+func createCacheBypassNamespace(ctx context.Context, prefix string, id uint64) string {
+	nsName := fmt.Sprintf("%s-%d", prefix, id)
+	_, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: nsName},
+	}, metav1.CreateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func(ctx context.Context) {
+		Expect(client.IgnoreNotFound(clientset.CoreV1().Namespaces().Delete(ctx, nsName, metav1.DeleteOptions{}))).To(Succeed())
+	})
+	return nsName
+}
+
+func newCacheBypassConfigMap(namespace, name string, objectLabels map[string]string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      name,
+			Labels:    objectLabels,
+		},
+		Data: map[string]string{"key": "value"},
+	}
+}
+
+type countingInformerCache struct {
+	cache.Cache
+	getInformerCalls atomic.Int32
+}
+
+var _ client.Reader = &countingInformerCache{}
+var _ cacheapi.Informers = &countingInformerCache{}
+
+func (c *countingInformerCache) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
+	c.getInformerCalls.Add(1)
+	return c.Cache.GetInformer(ctx, obj, opts...)
+}

@@ -19,6 +19,7 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -521,6 +523,173 @@ func TestConsistentFakeClientDisableReadYourWritesConsistency(t *testing.T) {
 	}
 }
 
+// TestConsistentFakeClientCacheBypass verifies representative reads and writes
+// for a GVK in CacheOptions.DisableFor never request an informer.
+func TestConsistentFakeClientCacheBypass(t *testing.T) {
+	t.Parallel()
+
+	deployment := func() *appsv1.Deployment {
+		return &appsv1.Deployment{Name: "test", Namespace: "default", UID: "test-uid"}
+	}
+	get := func(ctx context.Context, c client.Client, g *WithT) {
+		d := deployment()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(d), d)).To(Succeed())
+	}
+	getNotFound := func(ctx context.Context, c client.Client, g *WithT) {
+		d := deployment()
+		g.Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(d), d))).To(BeTrue())
+	}
+
+	testCases := []struct {
+		name string
+		init bool
+		run  func(context.Context, client.Client, *WithT)
+	}{
+		{name: "Get", init: true, run: get},
+		{name: "List", init: true, run: func(ctx context.Context, c client.Client, g *WithT) {
+			list := &appsv1.DeploymentList{}
+			g.Expect(c.List(ctx, list)).To(Succeed())
+			g.Expect(list.Items).To(HaveLen(1))
+		}},
+		{name: "Create", run: func(ctx context.Context, c client.Client, g *WithT) {
+			g.Expect(c.Create(ctx, deployment())).To(Succeed())
+			get(ctx, c, g)
+		}},
+		{name: "Delete", init: true, run: func(ctx context.Context, c client.Client, g *WithT) {
+			g.Expect(c.Delete(ctx, deployment())).To(Succeed())
+			getNotFound(ctx, c, g)
+		}},
+		{name: "Status Update", init: true, run: func(ctx context.Context, c client.Client, g *WithT) {
+			d := deployment()
+			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(d), d)).To(Succeed())
+			d.Status.Replicas = 5
+			g.Expect(c.Status().Update(ctx, d)).To(Succeed())
+			get(ctx, c, g)
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			var initObjects []client.Object
+			if tc.init {
+				initObjects = []client.Object{deployment()}
+			}
+			informers := &unexpectedInformerCache{}
+			c := newConsistentFakeClientWithCacheOptions(
+				t,
+				informers,
+				writebarrier.NewWriteBarrier(),
+				[]client.Object{&appsv1.Deployment{}},
+				false,
+				initObjects...,
+			)
+
+			tc.run(t.Context(), c, g)
+			g.Expect(informers.calls).To(BeZero())
+		})
+	}
+}
+
+// TestConsistentFakeClientCacheBypassUnstructured verifies the CacheOptions.Unstructured=false
+// decision for unstructured reads and writes.
+func TestConsistentFakeClientCacheBypassUnstructured(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	newObject := func() *unstructured.Unstructured {
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+		u.SetNamespace("default")
+		u.SetName("test")
+		return u
+	}
+	newList := func() *unstructured.UnstructuredList {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("DeploymentList"))
+		return list
+	}
+
+	informers := &unexpectedInformerCache{}
+	c := newConsistentFakeClientWithCacheOptions(t, informers, writebarrier.NewWriteBarrier(), nil, false)
+
+	obj := newObject()
+	g.Expect(apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(obj), newObject()))).To(BeTrue())
+	list := newList()
+	g.Expect(c.List(t.Context(), list)).To(Succeed())
+	g.Expect(list.Items).To(BeEmpty())
+
+	g.Expect(c.Create(t.Context(), obj)).To(Succeed())
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), newObject())).To(Succeed())
+	list = newList()
+	g.Expect(c.List(t.Context(), list)).To(Succeed())
+	g.Expect(list.Items).To(HaveLen(1))
+
+	g.Expect(informers.calls).To(BeZero())
+}
+
+// TestConsistentFakeClientTypedApplySharedGoType verifies that a typed apply
+// configuration can use its explicit GVK when its Go type has multiple GVKs.
+func TestConsistentFakeClientTypedApplySharedGoType(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	testScheme := runtime.NewScheme()
+	testScheme.AddKnownTypes(appsv1.SchemeGroupVersion, &appsv1.Deployment{})
+	testScheme.AddKnownTypes(schema.GroupVersion{Group: appsv1.GroupName, Version: "v1beta1"}, &appsv1.Deployment{})
+
+	var getCalls, applyCalls, beginCalls int
+	upstream := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				getCalls++
+				return nil
+			},
+			Apply: func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+				ac, ok := obj.(*appsv1applyconfigurations.DeploymentApplyConfiguration)
+				if !ok {
+					return errors.New("unexpected apply configuration type")
+				}
+				ac.ResourceVersion = ptr.To("1")
+				applyCalls++
+				return nil
+			},
+		}).
+		Build()
+
+	barrier := &keyWriteBarrierWithBeginCallback{WriteBarrier: writebarrier.NewWriteBarrier()}
+	barrier.beginCallback = func() { beginCalls++ }
+	c := newConsistentClientForTest(t, upstream, newFakeCache(), barrier, nil, false)
+
+	deployment := &appsv1.Deployment{}
+	deployment.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	deployment.SetNamespace("default")
+	deployment.SetName("test")
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(deployment), deployment)).To(Succeed())
+	g.Expect(getCalls).To(Equal(1))
+
+	ac := appsv1applyconfigurations.Deployment("test", "default").
+		WithAPIVersion(appsv1.SchemeGroupVersion.String()).
+		WithKind("Deployment")
+	g.Expect(c.Apply(t.Context(), ac, client.FieldOwner("test"))).To(Succeed())
+	g.Expect(applyCalls).To(Equal(1))
+	g.Expect(beginCalls).To(Equal(1), "Apply should continue through the consistency write path")
+}
+
+// unexpectedInformerCache fails the test if a consistent client requests an informer.
+type unexpectedInformerCache struct {
+	cacheapi.Informers
+	calls int
+}
+
+func (c *unexpectedInformerCache) GetInformer(context.Context, cacheapi.Object, ...cacheapi.InformerGetOption) (cacheapi.Informer, error) {
+	c.calls++
+	return nil, errors.New("GetInformer must not be called when the cache is bypassed")
+}
+
 // watchDelay is how long the fake cache lags behind the fake client.
 const watchDelay = 10 * time.Second
 
@@ -540,10 +709,49 @@ func newConsistentFakeClient(
 		WithInterceptorFuncs(fc.interceptorFuncs()).
 		Build()
 
+	return newConsistentClientForTest(t, upstream, fc, barrier, nil, false)
+}
+
+// newConsistentFakeClientWithCacheOptions returns a consistent client whose
+// cache-bypass decisions use a real base client configured with the given options.
+func newConsistentFakeClientWithCacheOptions(
+	t *testing.T,
+	informers cacheapi.Informers,
+	barrier writebarrier.WriteBarrier,
+	disableFor []client.Object,
+	cacheUnstructured bool,
+	initObjects ...client.Object,
+) client.Client {
+	t.Helper()
+
+	upstream := fake.NewClientBuilder().
+		WithGlobalResourceVersionCounter().
+		WithObjects(initObjects...).
+		Build()
+
+	return newConsistentClientForTest(t, upstream, informers, barrier, disableFor, cacheUnstructured)
+}
+
+func newConsistentClientForTest(
+	t *testing.T,
+	upstream client.Client,
+	informers cacheapi.Informers,
+	barrier writebarrier.WriteBarrier,
+	disableFor []client.Object,
+	cacheUnstructured bool,
+) client.Client {
+	t.Helper()
+
+	shouldBypassCache, err := client.NewCacheBypassFunc(upstream.Scheme(), upstream, disableFor, cacheUnstructured)
+	if err != nil {
+		t.Fatalf("failed to create cache bypass func: %v", err)
+	}
+
 	return client.NewConsistentClient(
 		&fakeConsistentClientUpstream{Client: upstream},
-		fc,
+		informers,
 		func() writebarrier.WriteBarrier { return barrier },
+		shouldBypassCache,
 	)
 }
 

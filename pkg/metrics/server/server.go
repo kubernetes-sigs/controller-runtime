@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	certutil "k8s.io/client-go/util/cert"
 
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/internal/httpserver"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
@@ -56,6 +58,10 @@ type Server interface {
 	// Start runs the server.
 	// It will install the metrics related resources depending on the server configuration.
 	Start(ctx context.Context) error
+
+	// StartedChecker returns a healthz.Checker which is healthy after the
+	// server has been started.
+	StartedChecker() healthz.Checker
 }
 
 // Options are all available options for the metrics.Server
@@ -177,12 +183,15 @@ type defaultServer struct {
 	// newCertWatcher creates the certificate watcher. It can be replaced in tests.
 	newCertWatcher func(certPath, keyPath string) (certWatcher, error)
 
-	// mu protects access to the bindAddr field.
+	// mu protects access to the bindAddr and started fields.
 	mu sync.RWMutex
 
 	// bindAddr is used to store the bindAddr after the listener has been created.
 	// This is used during testing to figure out the port that has been chosen randomly.
 	bindAddr string
+
+	// started is set to true immediately before the server is started.
+	started bool
 }
 
 // setDefaults does defaulting for the Server.
@@ -292,6 +301,10 @@ func (s *defaultServer) Start(ctx context.Context) error {
 		close(idleConnsClosed)
 	}()
 
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
+
 	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 		return err
 	}
@@ -379,6 +392,45 @@ func (s *defaultServer) createListener(ctx context.Context, certWatcherErr chan<
 	}
 
 	return tls.NewListener(l, cfg), nil
+}
+
+// StartedChecker returns a healthz.Checker which is healthy after the
+// server has been started.
+func (s *defaultServer) StartedChecker() healthz.Checker {
+	return func(_ *http.Request) error {
+		s.mu.RLock()
+		started, addr := s.started, s.bindAddr
+		s.mu.RUnlock()
+
+		if !started {
+			return errors.New("metrics server has not been started yet")
+		}
+
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return fmt.Errorf("metrics server is not reachable: %w", err)
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+			host = "localhost"
+		}
+		addr = net.JoinHostPort(host, port)
+
+		d := &net.Dialer{Timeout: 10 * time.Second}
+		var conn net.Conn
+		if s.options.SecureServing {
+			conn, err = tls.DialWithDialer(d, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
+		} else {
+			conn, err = d.Dial("tcp", addr)
+		}
+		if err != nil {
+			return fmt.Errorf("metrics server is not reachable: %w", err)
+		}
+
+		if err := conn.Close(); err != nil {
+			return fmt.Errorf("metrics server is not reachable: closing connection: %w", err)
+		}
+		return nil
+	}
 }
 
 func (s *defaultServer) GetBindAddr() string {

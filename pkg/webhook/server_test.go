@@ -213,7 +213,7 @@ var _ = Describe("Webhook Server", func() {
 			path.Join(servingOpts.LocalServingCertDir, "tls.key"),
 		)
 		Expect(err).NotTo(HaveOccurred())
-		finalGetCertificate := func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) { //nolint:unparam
+		finalGetCertificate := func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return &finalCert, nil
 		}
 		server = &DefaultServer{Options: Options{

@@ -45,7 +45,6 @@ import (
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -271,7 +270,7 @@ var _ = Describe("manger.Manager", func() {
 					LeaderElection:          true,
 					LeaderElectionNamespace: "default",
 					LeaderElectionID:        "test-leader-election-id-3-inprogress",
-					GracefulShutdownTimeout: ptr.To(time.Minute),
+					GracefulShutdownTimeout: new(time.Minute),
 					HealthProbeBindAddress:  "0",
 					Metrics:                 metricsserver.Options{BindAddress: "0"},
 					PprofBindAddress:        "0",

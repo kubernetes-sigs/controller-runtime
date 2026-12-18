@@ -409,7 +409,11 @@ func (c *fakeClient) Get(ctx context.Context, key client.ObjectKey, obj client.O
 	if err != nil {
 		return err
 	}
-	o, err := c.tracker.Get(gvr, key.Namespace, key.Name)
+	namespace, err := c.namespaceFor(ctx, gvk, key.Namespace)
+	if err != nil {
+		return err
+	}
+	o, err := c.tracker.Get(gvr, namespace, key.Name)
 	if err != nil {
 		return err
 	}
@@ -459,8 +463,13 @@ func (c *fakeClient) Watch(ctx context.Context, list client.ObjectList, opts ...
 	listOpts := client.ListOptions{}
 	listOpts.ApplyOptions(opts)
 
+	namespace, err := c.namespaceFor(ctx, gvk, listOpts.Namespace)
+	if err != nil {
+		return nil, err
+	}
+
 	gvr, _ := meta.UnsafeGuessKindToResource(gvk)
-	return c.tracker.Watch(gvr, listOpts.Namespace)
+	return c.tracker.Watch(gvr, namespace)
 }
 
 func (c *fakeClient) List(ctx context.Context, obj client.ObjectList, opts ...client.ListOption) error {
@@ -493,8 +502,16 @@ func (c *fakeClient) List(ctx context.Context, obj client.ObjectList, opts ...cl
 	listOpts := client.ListOptions{}
 	listOpts.ApplyOptions(opts)
 
+	namespace, err := c.namespaceFor(ctx, gvk, listOpts.Namespace)
+	if err != nil {
+		return err
+	}
+	if listOpts.Namespace != "" && namespace == "" {
+		return fmt.Errorf("failed to List: %s is cluster-scoped and does not support to filter by namespace %q", gvk, listOpts.Namespace)
+	}
+
 	gvr, _ := meta.UnsafeGuessKindToResource(gvk)
-	o, err := c.tracker.List(gvr, gvk, listOpts.Namespace)
+	o, err := c.tracker.List(gvr, gvk, namespace)
 	if err != nil {
 		return err
 	}
@@ -626,6 +643,23 @@ func (c *fakeClient) IsObjectNamespaced(ctx context.Context, obj runtime.Object)
 	return apiutil.IsObjectNamespaced(ctx, obj, c.scheme, c.restMapper)
 }
 
+func (c *fakeClient) namespaceFor(ctx context.Context, gvk schema.GroupVersionKind, namespace string) (string, error) {
+	mapping, err := c.restMapper.RESTMappingWithContext(ctx, gvk.GroupKind(), gvk.Version)
+	if meta.IsNoMatchError(err) {
+		return namespace, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to determine if %s is namespace-scoped: %w", gvk, err)
+	}
+	if mapping.Scope == nil || mapping.Scope.Name() == "" {
+		return "", fmt.Errorf("failed to determine if %s is namespace-scoped: scope cannot be identified, empty scope returned", gvk)
+	}
+	if mapping.Scope.Name() == meta.RESTScopeNameRoot {
+		return "", nil
+	}
+	return namespace, nil
+}
+
 func (c *fakeClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	if err := c.addToSchemeIfUnknownAndUnstructuredOrPartial(obj); err != nil {
 		return err
@@ -666,6 +700,11 @@ func (c *fakeClient) Create(ctx context.Context, obj client.Object, opts ...clie
 	if err != nil {
 		return err
 	}
+	namespace, err := c.namespaceFor(ctx, gvk, accessor.GetNamespace())
+	if err != nil {
+		return err
+	}
+	accessor.SetNamespace(namespace)
 
 	c.trackerWriteLock.Lock()
 	defer c.trackerWriteLock.Unlock()
@@ -676,7 +715,7 @@ func (c *fakeClient) Create(ctx context.Context, obj client.Object, opts ...clie
 		if generateNameBase != "" {
 			accessor.SetName(fmt.Sprintf("%s%s", generateNameBase, utilrand.String(randomLength)))
 		}
-		createErr = c.tracker.Create(gvr, obj, accessor.GetNamespace(), *createOptions.AsCreateOptions())
+		createErr = c.tracker.Create(gvr, obj, namespace, *createOptions.AsCreateOptions())
 		if createErr == nil || generateNameBase == "" || !apierrors.IsAlreadyExists(createErr) {
 			break
 		}
@@ -706,10 +745,19 @@ func (c *fakeClient) Delete(ctx context.Context, obj client.Object, opts ...clie
 	if err != nil {
 		return err
 	}
+	gvk, err := apiutil.GVKForObject(obj, c.scheme)
+	if err != nil {
+		return err
+	}
 	accessor, err := meta.Accessor(obj)
 	if err != nil {
 		return err
 	}
+	namespace, err := c.namespaceFor(ctx, gvk, accessor.GetNamespace())
+	if err != nil {
+		return err
+	}
+	accessor.SetNamespace(namespace)
 	delOptions := client.DeleteOptions{}
 	delOptions.ApplyOptions(opts)
 
@@ -764,11 +812,19 @@ func (c *fakeClient) DeleteAllOf(ctx context.Context, obj client.Object, opts ..
 		return nil
 	}
 
+	namespace, err := c.namespaceFor(ctx, gvk, dcOptions.Namespace)
+	if err != nil {
+		return err
+	}
+	if dcOptions.Namespace != "" && namespace == "" {
+		return fmt.Errorf("failed to DeleteAllOf: %s is cluster-scoped and does not support to filter by namespace %q", gvk, dcOptions.Namespace)
+	}
+
 	c.trackerWriteLock.Lock()
 	defer c.trackerWriteLock.Unlock()
 
 	gvr, _ := meta.UnsafeGuessKindToResource(gvk)
-	o, err := c.tracker.List(gvr, gvk, dcOptions.Namespace)
+	o, err := c.tracker.List(gvr, gvk, namespace)
 	if err != nil {
 		return err
 	}
@@ -795,10 +851,10 @@ func (c *fakeClient) DeleteAllOf(ctx context.Context, obj client.Object, opts ..
 }
 
 func (c *fakeClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
-	return c.update(obj, false, opts...)
+	return c.update(ctx, obj, false, opts...)
 }
 
-func (c *fakeClient) update(obj client.Object, isStatus bool, opts ...client.UpdateOption) error {
+func (c *fakeClient) update(ctx context.Context, obj client.Object, isStatus bool, opts ...client.UpdateOption) error {
 	if err := c.addToSchemeIfUnknownAndUnstructuredOrPartial(obj); err != nil {
 		return err
 	}
@@ -825,6 +881,11 @@ func (c *fakeClient) update(obj client.Object, isStatus bool, opts ...client.Upd
 	if err != nil {
 		return err
 	}
+	namespace, err := c.namespaceFor(ctx, gvk, accessor.GetNamespace())
+	if err != nil {
+		return err
+	}
+	accessor.SetNamespace(namespace)
 
 	c.trackerWriteLock.Lock()
 	defer c.trackerWriteLock.Unlock()
@@ -838,13 +899,13 @@ func (c *fakeClient) update(obj client.Object, isStatus bool, opts ...client.Upd
 	// We can ignore all errors here since update will fail if we encounter an error.
 	if isStatus || obj.GetManagedFields() == nil {
 		obj.SetManagedFields(nil)
-		current, _ := c.tracker.Get(gvr, accessor.GetNamespace(), accessor.GetName())
+		current, _ := c.tracker.Get(gvr, namespace, accessor.GetName())
 		if currentMetaObj, ok := current.(metav1.Object); ok {
 			obj.SetManagedFields(currentMetaObj.GetManagedFields())
 		}
 	}
 
-	if err := c.tracker.update(gvr, obj, accessor.GetNamespace(), isStatus, false, *updateOptions.AsUpdateOptions()); err != nil {
+	if err := c.tracker.update(gvr, obj, namespace, isStatus, false, *updateOptions.AsUpdateOptions()); err != nil {
 		return err
 	}
 
@@ -856,7 +917,7 @@ func (c *fakeClient) update(obj client.Object, isStatus bool, opts ...client.Upd
 }
 
 func (c *fakeClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	return c.patch(obj, patch, opts...)
+	return c.patch(ctx, obj, patch, opts...)
 }
 
 func (c *fakeClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
@@ -878,7 +939,7 @@ func (c *fakeClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, 
 	patchOpts := &client.PatchOptions{}
 	patchOpts.Raw = applyOpts.AsPatchOptions()
 
-	if err := c.patch(u, applyPatch, patchOpts); err != nil {
+	if err := c.patch(ctx, u, applyPatch, patchOpts); err != nil {
 		return err
 	}
 
@@ -918,7 +979,7 @@ func (p *fakeApplyPatch) Data(obj client.Object) ([]byte, error) {
 	return json.Marshal(obj)
 }
 
-func (c *fakeClient) patch(obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+func (c *fakeClient) patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 	if err := c.addToSchemeIfUnknownAndUnstructuredOrPartial(obj); err != nil {
 		return err
 	}
@@ -949,11 +1010,16 @@ func (c *fakeClient) patch(obj client.Object, patch client.Patch, opts ...client
 	if err != nil {
 		return err
 	}
+	namespace, err := c.namespaceFor(ctx, gvk, accessor.GetNamespace())
+	if err != nil {
+		return err
+	}
+	accessor.SetNamespace(namespace)
 
 	var isApplyCreate bool
 	c.trackerWriteLock.Lock()
 	defer c.trackerWriteLock.Unlock()
-	oldObj, err := c.tracker.Get(gvr, accessor.GetNamespace(), accessor.GetName())
+	oldObj, err := c.tracker.Get(gvr, namespace, accessor.GetName())
 	if err != nil {
 		if !apierrors.IsNotFound(err) || patch.Type() != types.ApplyPatchType {
 			return err
@@ -988,7 +1054,7 @@ func (c *fakeClient) patch(obj client.Object, patch client.Patch, opts ...client
 
 	action := testing.NewPatchActionWithOptions(
 		gvr,
-		accessor.GetNamespace(),
+		namespace,
 		accessor.GetName(),
 		patch.Type(),
 		data,
@@ -1331,13 +1397,13 @@ func (sw *fakeSubResourceClient) Update(ctx context.Context, obj client.Object, 
 		if err := applyScale(obj, scale); err != nil {
 			return err
 		}
-		return sw.client.update(obj, false, &updateOptions.UpdateOptions)
+		return sw.client.update(ctx, obj, false, &updateOptions.UpdateOptions)
 	default:
 		body := obj
 		if updateOptions.SubResourceBody != nil {
 			body = updateOptions.SubResourceBody
 		}
-		return sw.client.update(body, true, &updateOptions.UpdateOptions)
+		return sw.client.update(ctx, body, true, &updateOptions.UpdateOptions)
 	}
 }
 
@@ -1352,14 +1418,14 @@ func (sw *fakeSubResourceClient) Patch(ctx context.Context, obj client.Object, p
 
 	// this is necessary to identify that last call was made for status patch, through stack trace.
 	if sw.subResource == "status" {
-		return sw.statusPatch(body, patch, patchOptions)
+		return sw.statusPatch(ctx, body, patch, patchOptions)
 	}
 
-	return sw.client.patch(body, patch, &patchOptions.PatchOptions)
+	return sw.client.patch(ctx, body, patch, &patchOptions.PatchOptions)
 }
 
-func (sw *fakeSubResourceClient) statusPatch(body client.Object, patch client.Patch, patchOptions client.SubResourcePatchOptions) error {
-	return sw.client.patch(body, patch, &patchOptions.PatchOptions)
+func (sw *fakeSubResourceClient) statusPatch(ctx context.Context, body client.Object, patch client.Patch, patchOptions client.SubResourcePatchOptions) error {
+	return sw.client.patch(ctx, body, patch, &patchOptions.PatchOptions)
 }
 
 func (sw *fakeSubResourceClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
@@ -1407,7 +1473,7 @@ func (sw *fakeSubResourceClient) Apply(ctx context.Context, obj runtime.ApplyCon
 		if err := applyScale(targetObj, scale); err != nil {
 			return err
 		}
-		if err := sw.client.update(targetObj, false, &client.UpdateOptions{FieldManager: applyOpts.FieldManager}); err != nil {
+		if err := sw.client.update(ctx, targetObj, false, &client.UpdateOptions{FieldManager: applyOpts.FieldManager}); err != nil {
 			return err
 		}
 

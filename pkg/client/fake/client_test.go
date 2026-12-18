@@ -34,8 +34,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
@@ -103,6 +105,93 @@ var _ = Describe("Fake client", func() {
 				"test-key": "test-value",
 			},
 		}
+	})
+
+	It("should respect RESTMapper scope for cluster-scoped resources", func(ctx SpecContext) {
+		mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{rbacv1.SchemeGroupVersion, corev1.SchemeGroupVersion})
+		mapper.Add(rbacv1.SchemeGroupVersion.WithKind("ClusterRole"), meta.RESTScopeRoot)
+		mapper.Add(corev1.SchemeGroupVersion.WithKind("ConfigMap"), meta.RESTScopeNamespace)
+		cl := NewClientBuilder().WithRESTMapper(mapper).Build()
+
+		role := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-role", Namespace: "default"},
+		}
+		Expect(cl.Create(ctx, role)).To(Succeed())
+		Expect(role.Namespace).To(BeEmpty())
+
+		By("Getting the cluster-scoped object without a namespace")
+		byName := &rbacv1.ClusterRole{}
+		Expect(cl.Get(ctx, types.NamespacedName{Name: role.Name}, byName)).To(Succeed())
+		Expect(byName.Namespace).To(BeEmpty())
+
+		By("Ignoring a namespace on a cluster-scoped Get")
+		byNamespacedKey := &rbacv1.ClusterRole{}
+		Expect(cl.Get(ctx, types.NamespacedName{Name: role.Name, Namespace: "default"}, byNamespacedKey)).To(Succeed())
+		Expect(byNamespacedKey.Namespace).To(BeEmpty())
+
+		By("Updating a cluster-scoped object when the input carries a namespace")
+		updatedRole := byName.DeepCopy()
+		updatedRole.Namespace = "default"
+		updatedRole.Labels = map[string]string{"updated": "true"}
+		Expect(cl.Update(ctx, updatedRole)).To(Succeed())
+		Expect(updatedRole.Namespace).To(BeEmpty())
+
+		By("Patching a cluster-scoped object when the input carries a namespace")
+		patchBase := byName.DeepCopy()
+		patchedRole := patchBase.DeepCopy()
+		patchedRole.Namespace = "default"
+		patchedRole.Labels = map[string]string{"patched": "true"}
+		Expect(cl.Patch(ctx, patchedRole, client.MergeFrom(patchBase))).To(Succeed())
+		Expect(patchedRole.Namespace).To(BeEmpty())
+
+		By("Allowing an unfiltered cluster-scoped List")
+		roleList := &rbacv1.ClusterRoleList{}
+		Expect(cl.List(ctx, roleList)).To(Succeed())
+		Expect(roleList.Items).To(HaveLen(1))
+
+		By("Rejecting a namespace filter for a cluster-scoped List")
+		err := cl.List(ctx, &rbacv1.ClusterRoleList{}, client.InNamespace("default"))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("is cluster-scoped and does not support to filter by namespace"))
+
+		By("Rejecting a namespace filter for cluster-scoped DeleteAllOf")
+		err = cl.DeleteAllOf(ctx, &rbacv1.ClusterRole{}, client.InNamespace("default"))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("is cluster-scoped and does not support to filter by namespace"))
+
+		By("Watching cluster-scoped resources regardless of a supplied namespace")
+		watcher, err := cl.Watch(ctx, &rbacv1.ClusterRoleList{}, client.InNamespace("default"))
+		Expect(err).NotTo(HaveOccurred())
+		watcher.Stop()
+
+		By("Keeping namespace metadata for a namespaced resource")
+		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test-config-map", Namespace: "default"}}
+		Expect(cl.Create(ctx, configMap)).To(Succeed())
+		Expect(configMap.Namespace).To(Equal("default"))
+
+		By("Ignoring the supplied namespace when deleting a cluster-scoped object")
+		toDelete := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: role.Name, Namespace: "default"},
+		}
+		Expect(cl.Delete(ctx, toDelete)).To(Succeed())
+		err = cl.Get(ctx, types.NamespacedName{Name: role.Name}, &rbacv1.ClusterRole{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("should preserve namespace behavior when the RESTMapper has no mapping", func(ctx SpecContext) {
+		cl := NewClientBuilder().Build()
+		role := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "unmapped-cluster-role", Namespace: "default"},
+		}
+		Expect(cl.Create(ctx, role)).To(Succeed())
+
+		byName := &rbacv1.ClusterRole{}
+		err := cl.Get(ctx, types.NamespacedName{Name: role.Name}, byName)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		byNamespacedKey := &rbacv1.ClusterRole{}
+		Expect(cl.Get(ctx, types.NamespacedName{Name: role.Name, Namespace: "default"}, byNamespacedKey)).To(Succeed())
+		Expect(byNamespacedKey.Namespace).To(Equal("default"))
 	})
 
 	AssertClientWithoutIndexBehavior := func() {

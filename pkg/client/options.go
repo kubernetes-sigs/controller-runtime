@@ -354,7 +354,9 @@ func (o *CreateOptions) AsCreateOptions() *metav1.CreateOptions {
 		o.Raw = &metav1.CreateOptions{}
 	}
 
-	o.Raw.DryRun = o.DryRun
+	if o.DryRun != nil {
+		o.Raw.DryRun = o.DryRun
+	}
 	o.Raw.FieldManager = o.FieldManager
 	o.Raw.FieldValidation = o.FieldValidation
 	return o.Raw
@@ -443,10 +445,18 @@ func (o *DeleteOptions) AsDeleteOptions() *metav1.DeleteOptions {
 		o.Raw = &metav1.DeleteOptions{}
 	}
 
-	o.Raw.GracePeriodSeconds = o.GracePeriodSeconds
-	o.Raw.Preconditions = o.Preconditions
-	o.Raw.PropagationPolicy = o.PropagationPolicy
-	o.Raw.DryRun = o.DryRun
+	if o.GracePeriodSeconds != nil {
+		o.Raw.GracePeriodSeconds = o.GracePeriodSeconds
+	}
+	if o.Preconditions != nil {
+		o.Raw.Preconditions = o.Preconditions
+	}
+	if o.PropagationPolicy != nil {
+		o.Raw.PropagationPolicy = o.PropagationPolicy
+	}
+	if o.DryRun != nil {
+		o.Raw.DryRun = o.DryRun
+	}
 	return o.Raw
 }
 
@@ -921,7 +931,9 @@ func (o *UpdateOptions) AsUpdateOptions() *metav1.UpdateOptions {
 		o.Raw = &metav1.UpdateOptions{}
 	}
 
-	o.Raw.DryRun = o.DryRun
+	if o.DryRun != nil {
+		o.Raw.DryRun = o.DryRun
+	}
 	o.Raw.FieldManager = o.FieldManager
 	o.Raw.FieldValidation = o.FieldValidation
 	return o.Raw

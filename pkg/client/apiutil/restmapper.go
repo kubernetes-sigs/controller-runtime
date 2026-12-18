@@ -79,6 +79,9 @@ type mapper struct {
 
 // KindForWithContext implements meta.RESTMapperWithContext.KindForWithContext.
 func (m *mapper) KindForWithContext(ctx context.Context, resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, resource.Group, resource.Version); err != nil {
+		return schema.GroupVersionKind{}, err
+	}
 	res, err := m.getMapper().KindForWithContext(ctx, resource)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, resource.Group, resource.Version); err != nil {
@@ -92,6 +95,9 @@ func (m *mapper) KindForWithContext(ctx context.Context, resource schema.GroupVe
 
 // KindsForWithContext implements meta.RESTMapperWithContext.KindsForWithContext.
 func (m *mapper) KindsForWithContext(ctx context.Context, resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, resource.Group, resource.Version); err != nil {
+		return nil, err
+	}
 	res, err := m.getMapper().KindsForWithContext(ctx, resource)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, resource.Group, resource.Version); err != nil {
@@ -105,6 +111,9 @@ func (m *mapper) KindsForWithContext(ctx context.Context, resource schema.GroupV
 
 // ResourceForWithContext implements meta.RESTMapperWithContext.ResourceForWithContext.
 func (m *mapper) ResourceForWithContext(ctx context.Context, input schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, input.Group, input.Version); err != nil {
+		return schema.GroupVersionResource{}, err
+	}
 	res, err := m.getMapper().ResourceForWithContext(ctx, input)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, input.Group, input.Version); err != nil {
@@ -118,6 +127,9 @@ func (m *mapper) ResourceForWithContext(ctx context.Context, input schema.GroupV
 
 // ResourcesForWithContext implements meta.RESTMapperWithContext.ResourcesForWithContext.
 func (m *mapper) ResourcesForWithContext(ctx context.Context, input schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, input.Group, input.Version); err != nil {
+		return nil, err
+	}
 	res, err := m.getMapper().ResourcesForWithContext(ctx, input)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, input.Group, input.Version); err != nil {
@@ -131,6 +143,9 @@ func (m *mapper) ResourcesForWithContext(ctx context.Context, input schema.Group
 
 // RESTMappingWithContext implements meta.RESTMapperWithContext.RESTMappingWithContext.
 func (m *mapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, gk.Group, versions...); err != nil {
+		return nil, err
+	}
 	res, err := m.getMapper().RESTMappingWithContext(ctx, gk, versions...)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, gk.Group, versions...); err != nil {
@@ -144,6 +159,9 @@ func (m *mapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind
 
 // RESTMappingsWithContext implements meta.RESTMapperWithContext.RESTMappingsWithContext.
 func (m *mapper) RESTMappingsWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
+	if err := m.loadAllVersionsIfPartial(ctx, gk.Group, versions...); err != nil {
+		return nil, err
+	}
 	res, err := m.getMapper().RESTMappingsWithContext(ctx, gk, versions...)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, gk.Group, versions...); err != nil {
@@ -164,6 +182,23 @@ func (m *mapper) getMapper() meta.RESTMapperWithContext {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.mapper
+}
+
+// loadAllVersionsIfPartial loads every version of a group when the request does not name a version
+// but only some of the group's versions are cached, so the answer is not limited to those versions.
+func (m *mapper) loadAllVersionsIfPartial(ctx context.Context, groupName string, versions ...string) error {
+	if len(versions) > 1 || (len(versions) == 1 && versions[0] != "") {
+		return nil
+	}
+
+	m.mu.RLock()
+	partial := m.isGroupPartiallyCachedLocked(groupName)
+	m.mu.RUnlock()
+	if !partial {
+		return nil
+	}
+
+	return m.addKnownGroupAndReload(ctx, groupName)
 }
 
 // addKnownGroupAndReload reloads the mapper with updated information about missing API group.
@@ -360,6 +395,27 @@ func (m *mapper) isGroupVersionCachedLocked(gv schema.GroupVersion) bool {
 	if cachedGroup, ok := m.knownGroups[gv.Group]; ok {
 		_, cached := cachedGroup.VersionedResources[gv.Version]
 		return cached
+	}
+
+	return false
+}
+
+// isGroupPartiallyCachedLocked checks if the known groups cache is missing versions that the api groups cache
+// lists for a group.
+func (m *mapper) isGroupPartiallyCachedLocked(groupName string) bool {
+	knownGroup, ok := m.knownGroups[groupName]
+	if !ok {
+		return false
+	}
+	apiGroup, ok := m.apiGroups[groupName]
+	if !ok {
+		return false
+	}
+
+	for _, version := range apiGroup.Versions {
+		if _, cached := knownGroup.VersionedResources[version.Version]; !cached {
+			return true
+		}
 	}
 
 	return false

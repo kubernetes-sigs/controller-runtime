@@ -276,6 +276,7 @@ func newClient(config *rest.Config, options Options) (*client, Client, error) {
 		c,
 		informerCache,
 		writebarrier.NewWriteBarrier,
+		c.shouldBypassCache,
 		options.Log,
 	), nil
 }

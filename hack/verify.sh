@@ -39,4 +39,5 @@ make lint
 # CI runs only on Linux, so check that the code still compiles for Windows.
 header_text "building for windows"
 GOOS=windows go build ./...
+GOOS=windows go test -c -o /dev/null ./pkg/internal/testing/process
 (cd tools/setup-envtest && GOOS=windows go build ./...)

@@ -19,6 +19,7 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -29,8 +30,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -519,6 +522,192 @@ func TestConsistentFakeClientDisableReadYourWritesConsistency(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestConsistentClientDryRun(t *testing.T) {
+	t.Parallel()
+
+	// Use a per-method error to validate we are actually calling the correct method in the dry-run case.
+	errCreate := errors.New("reached upstream Create")
+	errUpdate := errors.New("reached upstream Update")
+	errPatch := errors.New("reached upstream Patch")
+	errApply := errors.New("reached upstream Apply")
+	errDelete := errors.New("reached upstream Delete")
+	errSubResourceUpdate := errors.New("reached upstream SubResourceUpdate")
+	errSubResourcePatch := errors.New("reached upstream SubResourcePatch")
+	errSubResourceApply := errors.New("reached upstream SubResourceApply")
+
+	upstream := fake.
+		NewClientBuilder().
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				return errCreate
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				return errUpdate
+			},
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				return errPatch
+			},
+			Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+				return errApply
+			},
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				return errDelete
+			},
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return errSubResourceUpdate
+			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				return errSubResourcePatch
+			},
+			SubResourceApply: func(ctx context.Context, cl client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				return errSubResourceApply
+			},
+		}).
+		Build()
+	c := client.NewConsistentClient(
+		&fakeConsistentClientUpstream{Client: upstream},
+		unexpectedInformerLookup{},
+		writebarrier.NewWriteBarrier,
+	)
+
+	for _, tc := range []struct {
+		name      string
+		wantErr   error
+		dryRun    func(context.Context) error
+		rawDryRun func(context.Context) error
+	}{
+		{
+			name:    "Create",
+			wantErr: errCreate,
+			dryRun: func(ctx context.Context) error {
+				return c.Create(ctx, &appsv1.Deployment{Name: "test", Namespace: "default"}, client.DryRunAll)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Create(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					&client.CreateOptions{Raw: &metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "Update",
+			wantErr: errUpdate,
+			dryRun: func(ctx context.Context) error {
+				return c.Update(ctx, &appsv1.Deployment{Name: "test", Namespace: "default"}, client.DryRunAll)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Update(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					&client.UpdateOptions{Raw: &metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "Patch",
+			wantErr: errPatch,
+			dryRun: func(ctx context.Context) error {
+				return c.Patch(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					client.RawPatch(types.MergePatchType, []byte("{}")),
+					client.DryRunAll,
+				)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Patch(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					client.RawPatch(types.MergePatchType, []byte("{}")),
+					&client.PatchOptions{Raw: &metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "Apply",
+			wantErr: errApply,
+			dryRun: func(ctx context.Context) error {
+				return c.Apply(ctx, appsv1applyconfigurations.Deployment("test", "default"), client.DryRunAll)
+			},
+		},
+		{
+			name:    "Delete",
+			wantErr: errDelete,
+			dryRun: func(ctx context.Context) error {
+				return c.Delete(ctx, &appsv1.Deployment{Name: "test", Namespace: "default"}, client.DryRunAll)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Delete(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					&client.DeleteOptions{Raw: &metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "SubResourceUpdate",
+			wantErr: errSubResourceUpdate,
+			dryRun: func(ctx context.Context) error {
+				return c.Status().Update(ctx, &appsv1.Deployment{Name: "test", Namespace: "default"}, client.DryRunAll)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Status().Update(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					&client.SubResourceUpdateOptions{Raw: &metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "SubResourcePatch",
+			wantErr: errSubResourcePatch,
+			dryRun: func(ctx context.Context) error {
+				return c.Status().Patch(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					client.RawPatch(types.MergePatchType, []byte("{}")),
+					client.DryRunAll,
+				)
+			},
+			rawDryRun: func(ctx context.Context) error {
+				return c.Status().Patch(
+					ctx,
+					&appsv1.Deployment{Name: "test", Namespace: "default"},
+					client.RawPatch(types.MergePatchType, []byte("{}")),
+					&client.SubResourcePatchOptions{Raw: &metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}},
+				)
+			},
+		},
+		{
+			name:    "SubResourceApply",
+			wantErr: errSubResourceApply,
+			dryRun: func(ctx context.Context) error {
+				return c.Status().Apply(ctx, appsv1applyconfigurations.Deployment("test", "default"), client.DryRunAll)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("DryRunAll", func(t *testing.T) {
+				NewWithT(t).Expect(tc.dryRun(t.Context())).To(MatchError(tc.wantErr))
+			})
+			if tc.rawDryRun != nil {
+				t.Run("RawDryRun", func(t *testing.T) {
+					NewWithT(t).Expect(tc.rawDryRun(t.Context())).To(MatchError(tc.wantErr))
+				})
+			}
+		})
+	}
+}
+
+type unexpectedInformerLookup struct {
+	cacheapi.Informers
+}
+
+func (unexpectedInformerLookup) GetInformer(context.Context, cacheapi.Object, ...cacheapi.InformerGetOption) (cacheapi.Informer, error) {
+	return nil, errors.New("unexpected informer lookup")
 }
 
 // watchDelay is how long the fake cache lags behind the fake client.

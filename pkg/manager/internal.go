@@ -288,6 +288,10 @@ func (cm *controllerManager) GetWebhookServer() webhook.Server {
 	return cm.webhookServer
 }
 
+func (cm *controllerManager) GetMetricsServer() metricsserver.Server {
+	return cm.metricsServer
+}
+
 func (cm *controllerManager) GetConverterRegistry() conversion.Registry {
 	return cm.converterRegistry
 }

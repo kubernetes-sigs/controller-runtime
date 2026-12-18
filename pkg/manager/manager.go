@@ -92,6 +92,10 @@ type Manager interface {
 	// GetWebhookServer returns a webhook.Server
 	GetWebhookServer() webhook.Server
 
+	// GetMetricsServer returns the metrics server, or nil if the metrics
+	// server is disabled.
+	GetMetricsServer() metricsserver.Server
+
 	// GetLogger returns this manager's logger.
 	GetLogger() logr.Logger
 

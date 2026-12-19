@@ -3869,3 +3869,57 @@ func (in *ChaosPod) DeepCopyObject() runtime.Object {
 	out.Status = in.Status
 	return out
 }
+
+var _ = Describe("DeleteAllOf field selector", func() {
+	It("should return an error and delete nothing when a field selector is set", func(ctx SpecContext) {
+		cl := NewClientBuilder().
+			WithObjects(
+				&corev1.ConfigMap{Name: "a", Namespace: "default"},
+				&corev1.ConfigMap{Name: "b", Namespace: "default"},
+			).
+			WithIndex(&corev1.ConfigMap{}, "metadata.name", func(obj client.Object) []string {
+				return []string{obj.GetName()}
+			}).
+			Build()
+
+		err := cl.DeleteAllOf(ctx, &corev1.ConfigMap{},
+			client.InNamespace("default"),
+			client.MatchingFields{"metadata.name": "a"})
+		Expect(err).To(MatchError(ContainSubstring("field selectors are not supported")))
+
+		Expect(cl.Get(ctx, client.ObjectKey{Name: "a", Namespace: "default"}, &corev1.ConfigMap{})).To(Succeed())
+		Expect(cl.Get(ctx, client.ObjectKey{Name: "b", Namespace: "default"}, &corev1.ConfigMap{})).To(Succeed())
+	})
+
+	It("should not treat an empty field selector as a field selector", func(ctx SpecContext) {
+		cl := NewClientBuilder().
+			WithObjects(&corev1.ConfigMap{Name: "a", Namespace: "default"}).
+			Build()
+
+		Expect(cl.DeleteAllOf(ctx, &corev1.ConfigMap{},
+			client.InNamespace("default"),
+			client.MatchingFieldsSelector{Selector: fields.Everything()})).To(Succeed())
+		err := cl.Get(ctx, client.ObjectKey{Name: "a", Namespace: "default"}, &corev1.ConfigMap{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("should still delete every labeled object when DeleteAllOf has no field selector", func(ctx SpecContext) {
+		cl := NewClientBuilder().
+			WithObjects(
+				&corev1.ConfigMap{Name: "a", Namespace: "default", Labels: map[string]string{"app": "x"}},
+				&corev1.ConfigMap{Name: "b", Namespace: "default", Labels: map[string]string{"app": "x"}},
+				&corev1.ConfigMap{Name: "c", Namespace: "default"},
+			).
+			Build()
+
+		err := cl.DeleteAllOf(ctx, &corev1.ConfigMap{},
+			client.InNamespace("default"),
+			client.MatchingLabels{"app": "x"})
+		Expect(err).NotTo(HaveOccurred())
+
+		list := &corev1.ConfigMapList{}
+		Expect(cl.List(ctx, list, client.InNamespace("default"))).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(list.Items[0].Name).To(Equal("c"))
+	})
+})

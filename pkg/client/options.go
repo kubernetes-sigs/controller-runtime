@@ -422,6 +422,12 @@ type DeleteOptions struct {
 	// was not configured with CacheOptions.EnableReadYourWritesConsistency.
 	DisableReadYourWritesConsistency bool
 
+	// ReturnRemainingObject indicates that obj should be updated with the object
+	// returned by the API server if it remains in storage, for example because it is
+	// held by finalizers or within its deletion grace period. Otherwise obj is left
+	// unchanged.
+	ReturnRemainingObject bool
+
 	// Raw represents raw DeleteOptions, as passed to the API server.
 	Raw *metav1.DeleteOptions
 
@@ -475,12 +481,27 @@ func (o *DeleteOptions) ApplyToDelete(do *DeleteOptions) {
 	if o.DisableReadYourWritesConsistency {
 		do.DisableReadYourWritesConsistency = true
 	}
+	if o.ReturnRemainingObject {
+		do.ReturnRemainingObject = true
+	}
 	if o.Raw != nil {
 		do.Raw = o.Raw
 	}
 	if o.DryRun != nil {
 		do.DryRun = o.DryRun
 	}
+}
+
+// ReturnRemainingObject updates obj with the object returned by the API server
+// if it remains in storage after the delete, for example because it is held by
+// finalizers or within its deletion grace period. Otherwise obj is left unchanged.
+const ReturnRemainingObject = returnRemainingObject(true)
+
+type returnRemainingObject bool
+
+// ApplyToDelete applies this configuration to the given delete options.
+func (returnRemainingObject) ApplyToDelete(opts *DeleteOptions) {
+	opts.ReturnRemainingObject = true
 }
 
 // GracePeriodSeconds sets the grace period for the deletion

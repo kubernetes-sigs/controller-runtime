@@ -943,6 +943,47 @@ var _ = Describe("Fake client", func() {
 
 		})
 
+		It("should reject adding a finalizer to an object that is being deleted", func(ctx SpecContext) {
+			namespacedName := types.NamespacedName{
+				Name:      "test-cm",
+				Namespace: "reject-new-finalizers",
+			}
+			By("Creating an object with a finalizer")
+			newObj := &corev1.ConfigMap{
+				Name:       namespacedName.Name,
+				Namespace:  namespacedName.Namespace,
+				Finalizers: []string{"finalizers.sigs.k8s.io/test"},
+			}
+			Expect(cl.Create(ctx, newObj)).To(Succeed())
+
+			By("Deleting the object")
+			Expect(cl.Delete(ctx, newObj)).To(Succeed())
+			obj := &corev1.ConfigMap{}
+			Expect(cl.Get(ctx, namespacedName, obj)).To(Succeed())
+			Expect(obj.DeletionTimestamp).NotTo(BeNil())
+
+			By("Adding a finalizer with Update")
+			updated := obj.DeepCopy()
+			updated.Finalizers = append(updated.Finalizers, "finalizers.sigs.k8s.io/new")
+			err := cl.Update(ctx, updated)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "got error %v", err)
+
+			By("Adding a finalizer with Patch")
+			patched := obj.DeepCopy()
+			patched.Finalizers = append(patched.Finalizers, "finalizers.sigs.k8s.io/new")
+			err = cl.Patch(ctx, patched, client.MergeFrom(obj))
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "got error %v", err)
+
+			By("Checking the finalizers did not change")
+			Expect(cl.Get(ctx, namespacedName, obj)).To(Succeed())
+			Expect(obj.Finalizers).To(ConsistOf("finalizers.sigs.k8s.io/test"))
+
+			By("Removing the finalizer")
+			obj.Finalizers = nil
+			Expect(cl.Update(ctx, obj)).To(Succeed())
+			Expect(apierrors.IsNotFound(cl.Get(ctx, namespacedName, obj))).To(BeTrue())
+		})
+
 		It("should be able to Delete a Collection", func(ctx SpecContext) {
 			By("Deleting a deploymentList")
 			err := cl.DeleteAllOf(ctx, &appsv1.Deployment{}, client.InNamespace("ns1"))
@@ -3485,6 +3526,21 @@ var _ = Describe("Fake client", func() {
 		obj.DeletionTimestamp = &later
 		Expect(cl.Apply(ctx, obj, client.FieldOwner("foo"))).NotTo(HaveOccurred())
 		Expect(*obj.DeletionTimestamp).To(BeEquivalentTo(now))
+	})
+
+	It("will reject adding a finalizer through SSA to an object that is being deleted", func(ctx SpecContext) {
+		cl := NewClientBuilder().Build()
+		obj := corev1applyconfigurations.
+			ConfigMap("foo", "default").
+			WithFinalizers("foo.bar")
+		Expect(cl.Apply(ctx, obj, client.FieldOwner("foo"))).To(Succeed())
+		Expect(cl.Delete(ctx, &corev1.ConfigMap{Name: "foo", Namespace: "default"})).To(Succeed())
+
+		obj = corev1applyconfigurations.
+			ConfigMap("foo", "default").
+			WithFinalizers("foo.bar", "foo.baz")
+		err := cl.Apply(ctx, obj, client.FieldOwner("foo"))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "got error %v", err)
 	})
 
 	It("will error out if an object with invalid managedFields is added", func(ctx SpecContext) {

@@ -26,6 +26,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -309,6 +310,12 @@ func (t versionedTracker) updateObject(
 
 	if accessor.GetResourceVersion() != oldAccessor.GetResourceVersion() {
 		return nil, false, apierrors.NewConflict(gvr.GroupResource(), accessor.GetName(), errors.New("object was modified"))
+	}
+	// Like the apiserver, refuse to add finalizers once the object is being deleted.
+	if !oldAccessor.GetDeletionTimestamp().IsZero() {
+		if errs := apimachineryvalidation.ValidateNoNewFinalizers(accessor.GetFinalizers(), oldAccessor.GetFinalizers(), field.NewPath("metadata", "finalizers")); len(errs) > 0 {
+			return nil, false, apierrors.NewInvalid(gvk.GroupKind(), accessor.GetName(), errs)
+		}
 	}
 	if oldAccessor.GetResourceVersion() == "" {
 		oldAccessor.SetResourceVersion("0")

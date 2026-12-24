@@ -17,6 +17,7 @@ limitations under the License.
 package admission
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+
+	"sigs.k8s.io/controller-runtime/pkg/webhook/internal/metrics"
 )
 
 var admissionScheme = runtime.NewScheme()
@@ -62,7 +65,8 @@ func init() {
 var _ http.Handler = &Webhook{}
 
 func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	requestCtx := r.Context()
+	ctx := requestCtx
 	if wh.WithContextFunc != nil {
 		ctx = wh.WithContextFunc(ctx, r)
 	}
@@ -70,7 +74,7 @@ func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body == nil || r.Body == http.NoBody {
 		err := errors.New("request body is empty")
 		wh.getLogger(nil).Error(err, "bad request")
-		wh.writeResponse(w, Errored(http.StatusBadRequest, err))
+		wh.writeResponse(requestCtx, w, Errored(http.StatusBadRequest, err))
 		return
 	}
 
@@ -79,13 +83,13 @@ func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		wh.getLogger(nil).Error(err, "unable to read the body from the incoming request")
-		wh.writeResponse(w, Errored(http.StatusBadRequest, err))
+		wh.writeResponse(requestCtx, w, Errored(http.StatusBadRequest, err))
 		return
 	}
 	if limitedReader.N <= 0 {
 		err := fmt.Errorf("request entity is too large; limit is %d bytes", maxRequestSize)
 		wh.getLogger(nil).Error(err, "unable to read the body from the incoming request; limit reached")
-		wh.writeResponse(w, Errored(http.StatusRequestEntityTooLarge, err))
+		wh.writeResponse(requestCtx, w, Errored(http.StatusRequestEntityTooLarge, err))
 		return
 	}
 
@@ -93,7 +97,7 @@ func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if contentType := r.Header.Get("Content-Type"); contentType != "application/json" {
 		err = fmt.Errorf("contentType=%s, expected application/json", contentType)
 		wh.getLogger(nil).Error(err, "unable to process a request with unknown content type")
-		wh.writeResponse(w, Errored(http.StatusBadRequest, err))
+		wh.writeResponse(requestCtx, w, Errored(http.StatusBadRequest, err))
 		return
 	}
 
@@ -112,22 +116,22 @@ func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, actualAdmRevGVK, err := admissionCodecs.UniversalDeserializer().Decode(body, nil, &ar)
 	if err != nil {
 		wh.getLogger(nil).Error(err, "unable to decode the request")
-		wh.writeResponse(w, Errored(http.StatusBadRequest, err))
+		wh.writeResponse(requestCtx, w, Errored(http.StatusBadRequest, err))
 		return
 	}
 	wh.getLogger(&req).V(5).Info("received request")
 
-	wh.writeResponseTyped(w, wh.Handle(ctx, req), actualAdmRevGVK)
+	wh.writeResponseTyped(requestCtx, w, wh.Handle(ctx, req), actualAdmRevGVK)
 }
 
 // writeResponse writes response to w generically, i.e. without encoding GVK information.
-func (wh *Webhook) writeResponse(w io.Writer, response Response) {
-	wh.writeAdmissionResponse(w, v1.AdmissionReview{Response: &response.AdmissionResponse})
+func (wh *Webhook) writeResponse(ctx context.Context, w io.Writer, response Response) {
+	wh.writeAdmissionResponse(ctx, w, v1.AdmissionReview{Response: &response.AdmissionResponse})
 }
 
 // writeResponseTyped writes response to w with GVK set to admRevGVK, which is necessary
 // if multiple AdmissionReview versions are permitted by the webhook.
-func (wh *Webhook) writeResponseTyped(w io.Writer, response Response, admRevGVK *schema.GroupVersionKind) {
+func (wh *Webhook) writeResponseTyped(ctx context.Context, w io.Writer, response Response, admRevGVK *schema.GroupVersionKind) {
 	ar := v1.AdmissionReview{
 		Response: &response.AdmissionResponse,
 	}
@@ -139,12 +143,13 @@ func (wh *Webhook) writeResponseTyped(w io.Writer, response Response, admRevGVK 
 	} else {
 		ar.SetGroupVersionKind(*admRevGVK)
 	}
-	wh.writeAdmissionResponse(w, ar)
+	wh.writeAdmissionResponse(ctx, w, ar)
 }
 
 // writeAdmissionResponse writes ar to w.
-func (wh *Webhook) writeAdmissionResponse(w io.Writer, ar v1.AdmissionReview) {
-	if err := json.NewEncoder(w).Encode(ar); err != nil {
+func (wh *Webhook) writeAdmissionResponse(ctx context.Context, w io.Writer, ar v1.AdmissionReview) {
+	firstWrite := &responseWriteTracker{Writer: w}
+	if err := json.NewEncoder(firstWrite).Encode(ar); err != nil {
 		wh.getLogger(nil).Error(err, "unable to encode and write the response")
 		// Since the `ar v1.AdmissionReview` is a clear and legal object,
 		// it should not have problem to be marshalled into bytes.
@@ -152,10 +157,15 @@ func (wh *Webhook) writeAdmissionResponse(w io.Writer, ar v1.AdmissionReview) {
 		// e.g., broken pipe, so we can only write the error response once,
 		// to avoid endless circular calling.
 		serverError := Errored(http.StatusInternalServerError, err)
-		if err := json.NewEncoder(w).Encode(v1.AdmissionReview{Response: &serverError.AdmissionResponse}); err != nil {
+		fallback := v1.AdmissionReview{Response: &serverError.AdmissionResponse}
+		if err := json.NewEncoder(w).Encode(fallback); err != nil {
 			wh.getLogger(nil).Error(err, "still unable to encode and write the InternalServerError response")
+		} else if !firstWrite.wroteBytes {
+			// A fallback appended to a partial response isn't a valid AdmissionReview.
+			observeAdmissionResponse(ctx, fallback)
 		}
 	} else {
+		observeAdmissionResponse(ctx, ar)
 		if log := wh.getLogger(nil); log.V(5).Enabled() {
 			res := ar.Response
 			if res.Result != nil {
@@ -163,6 +173,27 @@ func (wh *Webhook) writeAdmissionResponse(w io.Writer, ar v1.AdmissionReview) {
 			}
 			log.V(5).Info("wrote response", "requestID", res.UID, "allowed", res.Allowed)
 		}
+	}
+}
+
+type responseWriteTracker struct {
+	io.Writer
+	wroteBytes bool
+}
+
+func (w *responseWriteTracker) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.wroteBytes = w.wroteBytes || n > 0
+	return n, err
+}
+
+func observeAdmissionResponse(ctx context.Context, ar v1.AdmissionReview) {
+	if ar.Response != nil {
+		var code int32
+		if ar.Response.Result != nil {
+			code = ar.Response.Result.Code
+		}
+		metrics.ObserveAdmissionResponse(ctx, code)
 	}
 }
 

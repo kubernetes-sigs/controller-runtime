@@ -17,7 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"context"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,6 +54,16 @@ var (
 		)
 	}()
 
+	// AdmissionResponseTotal counts successfully written admission responses by
+	// their body status code, independently of the HTTP transport status.
+	AdmissionResponseTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "controller_runtime_webhook_admission_responses_total",
+			Help: "Total number of written admission responses by admission response status code.",
+		},
+		[]string{"webhook", "code"},
+	)
+
 	// RequestInFlight is a prometheus metric which is a gauge of the in-flight admission requests.
 	RequestInFlight = func() *prometheus.GaugeVec {
 		return prometheus.NewGaugeVec(
@@ -65,7 +77,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(RequestLatency, RequestTotal, RequestInFlight)
+	metrics.Registry.MustRegister(RequestLatency, RequestTotal, RequestInFlight, AdmissionResponseTotal)
 }
 
 // InstrumentedHook adds some instrumentation on top of the given webhook.
@@ -80,11 +92,38 @@ func InstrumentedHook(path string, hookRaw http.Handler) http.Handler {
 	cnt.WithLabelValues("200")
 	cnt.WithLabelValues("500")
 
+	// Carry the configured metric label to admission handlers, rather than
+	// deriving a label from the untrusted request URL.
+	hook := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), webhookPathKey{}, path)
+		hookRaw.ServeHTTP(w, r.WithContext(ctx))
+	})
+
 	return promhttp.InstrumentHandlerDuration(
 		lat,
 		promhttp.InstrumentHandlerCounter(
 			cnt,
-			promhttp.InstrumentHandlerInFlight(gge, hookRaw),
+			promhttp.InstrumentHandlerInFlight(gge, hook),
 		),
 	)
+}
+
+type webhookPathKey struct{}
+
+// ObserveAdmissionResponse records a written admission response when the
+// request was instrumented. Limit the status label cardinality even if a
+// handler supplied an invalid code.
+func ObserveAdmissionResponse(ctx context.Context, code int32) {
+	path, ok := ctx.Value(webhookPathKey{}).(string)
+	if !ok {
+		return
+	}
+	label := "unknown"
+	if code == 0 {
+		code = http.StatusOK
+	}
+	if code >= 100 && code <= 599 {
+		label = strconv.FormatInt(int64(code), 10)
+	}
+	AdmissionResponseTotal.WithLabelValues(path, label).Inc()
 }

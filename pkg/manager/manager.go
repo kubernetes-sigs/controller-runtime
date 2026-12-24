@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -105,6 +106,13 @@ type Manager interface {
 
 // Options are the arguments for creating a new Manager.
 type Options struct {
+	// UserAgentID replaces the command name in the default Kubernetes User-Agent
+	// used by the manager's cluster clients, retaining the version and platform information.
+	// Use a valid HTTP product name without a slash.
+	// It has no effect if rest.Config.UserAgent is set or UserAgentID is empty.
+	// Leader-election lease requests retain their existing User-Agent.
+	UserAgentID string
+
 	// Scheme is the scheme used to resolve runtime.Objects to GroupVersionKinds / Resources.
 	// Defaults to the kubernetes/client-go scheme.Scheme, but it's almost always better
 	// to pass your own scheme in. See the documentation in pkg/scheme for more information.
@@ -313,6 +321,16 @@ func New(config *rest.Config, options Options) (Manager, error) {
 	if config == nil {
 		return nil, errors.New("must specify Config")
 	}
+	// Apply the optional ID before creating clients in both the manager and its cluster.
+	// Only copy here when overriding the default so GetConfig retains its existing
+	// behavior when no override is applied.
+	if options.UserAgentID != "" && config.UserAgent == "" {
+		if _, suffix, ok := strings.Cut(rest.DefaultKubernetesUserAgent(), "/"); ok {
+			config = rest.CopyConfig(config)
+			config.UserAgent = options.UserAgentID + "/" + suffix
+		}
+	}
+
 	// Set default values for options fields
 	options, err := setOptionsDefaults(config, options)
 	if err != nil {

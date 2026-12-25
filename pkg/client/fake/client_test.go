@@ -2203,6 +2203,196 @@ var _ = Describe("Fake client", func() {
 		Expect(cmp.Diff(obj, actual)).To(BeEmpty())
 	})
 
+	It("should list typed objects after an unstructured status update of an object stored without TypeMeta", func(ctx SpecContext) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod",
+				Namespace: "ns",
+				Labels:    map[string]string{"app": "test"},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyAlways,
+			},
+		}
+		cl := NewClientBuilder().WithStatusSubresource(&corev1.Pod{}).WithObjects(pod).Build()
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), u)).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, string(corev1.PodRunning), "status", "phase")).To(Succeed())
+		// Non-status changes made through an unstructured status update must be ignored.
+		Expect(unstructured.SetNestedField(u.Object, string(corev1.RestartPolicyNever), "spec", "restartPolicy")).To(Succeed())
+		Expect(cl.Status().Update(ctx, u)).To(Succeed())
+
+		got := &corev1.Pod{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(Succeed())
+		Expect(got.Status.Phase).To(Equal(corev1.PodRunning))
+		Expect(got.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyAlways))
+		Expect(got.Labels).To(Equal(map[string]string{"app": "test"}))
+
+		podList := &corev1.PodList{}
+		Expect(cl.List(ctx, podList)).To(Succeed())
+		Expect(podList.Items).To(HaveLen(1))
+		Expect(podList.Items[0].Name).To(Equal(pod.Name))
+		Expect(podList.Items[0].Namespace).To(Equal(pod.Namespace))
+		Expect(podList.Items[0].Status.Phase).To(Equal(corev1.PodRunning))
+		Expect(podList.Items[0].Spec.RestartPolicy).To(Equal(corev1.RestartPolicyAlways))
+
+		uList := &unstructured.UnstructuredList{}
+		uList.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PodList"))
+		Expect(cl.List(ctx, uList)).To(Succeed())
+		Expect(uList.Items).To(HaveLen(1))
+		Expect(uList.Items[0].GetName()).To(Equal(pod.Name))
+		Expect(uList.Items[0].GetNamespace()).To(Equal(pod.Namespace))
+
+		// A repeated unstructured status update must also preserve the typed storage.
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), u)).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, string(corev1.PodSucceeded), "status", "phase")).To(Succeed())
+		Expect(cl.Status().Update(ctx, u)).To(Succeed())
+
+		repeatedList := &corev1.PodList{}
+		Expect(cl.List(ctx, repeatedList)).To(Succeed())
+		Expect(repeatedList.Items).To(HaveLen(1))
+		Expect(repeatedList.Items[0].Status.Phase).To(Equal(corev1.PodSucceeded))
+		Expect(repeatedList.Items[0].Spec.RestartPolicy).To(Equal(corev1.RestartPolicyAlways))
+	})
+
+	It("should keep multiple objects listable and detect conflicts across status updates", func(ctx SpecContext) {
+		unstructuredPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-unstructured-update", Namespace: "ns"},
+			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways},
+		}
+		typedPod := &corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-typed-update", Namespace: "ns"},
+			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyOnFailure},
+		}
+		cl := NewClientBuilder().WithObjects(unstructuredPod, typedPod).Build()
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(unstructuredPod), u)).To(Succeed())
+		stale := u.DeepCopy()
+		Expect(unstructured.SetNestedField(u.Object, string(corev1.PodRunning), "status", "phase")).To(Succeed())
+		Expect(cl.Status().Update(ctx, u)).To(Succeed())
+		Expect(u.GetResourceVersion()).ToNot(Equal(stale.GetResourceVersion()))
+
+		// A status update using the stale resourceVersion must conflict.
+		Expect(unstructured.SetNestedField(stale.Object, string(corev1.PodFailed), "status", "phase")).To(Succeed())
+		err := cl.Status().Update(ctx, stale)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+
+		// A typed status update on the second Pod (with TypeMeta) must keep working.
+		typedGet := &corev1.Pod{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(typedPod), typedGet)).To(Succeed())
+		typedGet.Status.Phase = corev1.PodPending
+		Expect(cl.Status().Update(ctx, typedGet)).To(Succeed())
+
+		podList := &corev1.PodList{}
+		Expect(cl.List(ctx, podList)).To(Succeed())
+		Expect(podList.Items).To(HaveLen(2))
+		items := map[string]corev1.Pod{}
+		for _, item := range podList.Items {
+			items[item.Name] = item
+		}
+		Expect(items).To(HaveLen(2))
+		Expect(items["pod-unstructured-update"].Status.Phase).To(Equal(corev1.PodRunning))
+		Expect(items["pod-unstructured-update"].Spec.RestartPolicy).To(Equal(corev1.RestartPolicyAlways))
+		Expect(items["pod-typed-update"].Status.Phase).To(Equal(corev1.PodPending))
+		Expect(items["pod-typed-update"].Spec.RestartPolicy).To(Equal(corev1.RestartPolicyOnFailure))
+	})
+
+	It("should handle unstructured status updates for registered custom resources", func(ctx SpecContext) {
+		testScheme := runtime.NewScheme()
+		addChaosPodToScheme(testScheme)
+		testScheme.AddKnownTypes(chaosPodGV, &ChaosPodList{})
+
+		obj := &ChaosPod{
+			ObjectMeta: metav1.ObjectMeta{Name: "chaos-pod", Namespace: "default"},
+			Spec:       ChaosPodSpec{Image: "original-image"},
+		}
+		cl := NewClientBuilder().WithScheme(testScheme).WithStatusSubresource(&ChaosPod{}).WithObjects(obj).Build()
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(chaosPodGV.WithKind("ChaosPod"))
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), u)).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "Ready", "status", "phase")).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "mutated-image", "spec", "image")).To(Succeed())
+		Expect(cl.Status().Update(ctx, u)).To(Succeed())
+
+		actual := &ChaosPod{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), actual)).To(Succeed())
+		Expect(actual.Status.Phase).To(Equal("Ready"))
+		Expect(actual.Spec.Image).To(Equal("original-image"))
+
+		list := &ChaosPodList{}
+		Expect(cl.List(ctx, list)).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(list.Items[0].Name).To(Equal("chaos-pod"))
+		Expect(list.Items[0].Status.Phase).To(Equal("Ready"))
+		Expect(list.Items[0].Spec.Image).To(Equal("original-image"))
+	})
+
+	It("should reject status updates for custom resources without a status subresource", func(ctx SpecContext) {
+		testScheme := runtime.NewScheme()
+		addChaosPodToScheme(testScheme)
+
+		obj := &ChaosPod{
+			ObjectMeta: metav1.ObjectMeta{Name: "chaos-pod", Namespace: "default"},
+			Spec:       ChaosPodSpec{Image: "original-image"},
+		}
+		cl := NewClientBuilder().WithScheme(testScheme).WithObjects(obj).Build()
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(chaosPodGV.WithKind("ChaosPod"))
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), u)).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "Ready", "status", "phase")).To(Succeed())
+		err := cl.Status().Update(ctx, u)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		actual := &ChaosPod{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), actual)).To(Succeed())
+		Expect(actual.Status.Phase).To(BeEmpty())
+	})
+
+	It("should handle unstructured status updates and lists for unregistered GVKs", func(ctx SpecContext) {
+		testScheme := runtime.NewScheme()
+		obj := &unstructured.Unstructured{}
+		obj.SetAPIVersion("example.com/v1")
+		obj.SetKind("Widget")
+		obj.SetName("widget")
+		obj.SetNamespace("default")
+		Expect(unstructured.SetNestedField(obj.Object, "original", "spec", "value")).To(Succeed())
+		Expect(unstructured.SetNestedField(obj.Object, map[string]any{"state": "pending"}, "status")).To(Succeed())
+
+		cl := NewClientBuilder().WithScheme(testScheme).WithStatusSubresource(obj).WithObjects(obj).Build()
+
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(obj.GroupVersionKind())
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), u)).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, map[string]any{"state": "ready"}, "status")).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "mutated", "spec", "value")).To(Succeed())
+		Expect(cl.Status().Update(ctx, u)).To(Succeed())
+
+		actual := &unstructured.Unstructured{}
+		actual.SetGroupVersionKind(obj.GroupVersionKind())
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), actual)).To(Succeed())
+		Expect(actual.Object["status"]).To(BeEquivalentTo(map[string]any{"state": "ready"}))
+		Expect(actual.Object["spec"]).To(BeEquivalentTo(map[string]any{"value": "original"}))
+
+		uList := &unstructured.UnstructuredList{}
+		uList.SetGroupVersionKind(obj.GroupVersionKind().GroupVersion().WithKind("WidgetList"))
+		Expect(cl.List(ctx, uList)).To(Succeed())
+		Expect(uList.Items).To(HaveLen(1))
+		Expect(uList.Items[0].GetName()).To(Equal("widget"))
+
+		// An object without a GVK cannot be used for a status update.
+		invalid := &unstructured.Unstructured{}
+		Expect(cl.Status().Update(ctx, invalid)).To(HaveOccurred())
+	})
+
 	It("should not change the status of unstructured objects that are configured to have a status subresource on patch", func(ctx SpecContext) {
 		obj := &unstructured.Unstructured{}
 		obj.SetAPIVersion("foo/v1")
@@ -3867,5 +4057,26 @@ func (in *ChaosPod) DeepCopyObject() runtime.Object {
 	out.ObjectMeta = *in.ObjectMeta.DeepCopy()
 	out.Spec = in.Spec
 	out.Status = in.Status
+	return out
+}
+
+// ChaosPodList is the list type for ChaosPod.
+type ChaosPodList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+
+	Items []ChaosPod `json:"items"`
+}
+
+func (in *ChaosPodList) DeepCopyObject() runtime.Object {
+	if in == nil {
+		return nil
+	}
+	out := &ChaosPodList{TypeMeta: in.TypeMeta}
+	in.ListMeta.DeepCopyInto(&out.ListMeta)
+	out.Items = make([]ChaosPod, len(in.Items))
+	for i := range in.Items {
+		out.Items[i] = *in.Items[i].DeepCopyObject().(*ChaosPod)
+	}
 	return out
 }

@@ -1567,7 +1567,6 @@ func inTreeResourcesWithStatus() []schema.GroupVersionKind {
 		{Group: "certificates.k8s.io", Version: "v1", Kind: "CertificateSigningRequest"},
 
 		{Group: "networking.k8s.io", Version: "v1", Kind: "Ingress"},
-		{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"},
 
 		{Group: "policy", Version: "v1", Kind: "PodDisruptionBudget"},
 

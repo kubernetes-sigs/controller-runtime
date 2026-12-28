@@ -32,6 +32,7 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
@@ -51,6 +52,7 @@ import (
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	autoscalingv1applyconfigurations "k8s.io/client-go/applyconfigurations/autoscaling/v1"
 	corev1applyconfigurations "k8s.io/client-go/applyconfigurations/core/v1"
+	networkingv1applyconfigurations "k8s.io/client-go/applyconfigurations/networking/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/testing"
@@ -1926,6 +1928,19 @@ var _ = Describe("Fake client", func() {
 		initial.ResourceVersion = actual.ResourceVersion
 		initial.Status = actual.Status
 		Expect(initial).To(BeComparableTo(actual))
+	})
+
+	// https://github.com/kubernetes-sigs/controller-runtime/issues/3732
+	It("should apply objects whose kind has no status subresource in the API", func(ctx SpecContext) {
+		cl := NewClientBuilder().Build()
+
+		networkPolicy := networkingv1applyconfigurations.NetworkPolicy("deny-all", "default").
+			WithSpec(networkingv1applyconfigurations.NetworkPolicySpec())
+		Expect(cl.Apply(ctx, networkPolicy, client.FieldOwner("test"))).To(Succeed())
+
+		actual := &networkingv1.NetworkPolicy{}
+		Expect(cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "deny-all"}, actual)).To(Succeed())
+		Expect(actual.Spec).To(BeComparableTo(networkingv1.NetworkPolicySpec{}))
 	})
 
 	// https://github.com/kubernetes-sigs/controller-runtime/issues/3423

@@ -29,8 +29,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -142,7 +144,7 @@ func TestConsistentFakeClient(t *testing.T) {
 		d := deployment()
 		scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 8}}
 		g.Expect(c.SubResource("scale").Update(ctx, d, client.WithSubResourceBody(scale))).To(Succeed())
-		return resourceVersion(g, d.GetResourceVersion())
+		return resourceVersion(g, scale.GetResourceVersion())
 	}
 
 	get := func(ctx context.Context, c client.Client, g *WithT, writtenRV <-chan int64) {
@@ -363,6 +365,122 @@ func TestConsistentFakeClient(t *testing.T) {
 	}
 }
 
+func TestConsistentFakeClientSubResourceBodyResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		patch       bool
+		staleParent bool
+	}{
+		{name: "scale Update with empty parent RV"},
+		{name: "scale Update with stale parent RV", staleParent: true},
+		{name: "scale Patch with empty parent RV", patch: true},
+		{name: "scale Patch with stale parent RV", patch: true, staleParent: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctx := t.Context()
+				deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "test-uid"}}
+				c := newConsistentFakeClient(t, writebarrier.NewWriteBarrier(), deployment)
+				synctest.Wait() // wait for cache start to finish
+
+				parent := deployment.DeepCopy()
+				if tc.staleParent {
+					// Ensure the parent's RV is already observed, so using it would not wait for the scale write.
+					g.Expect(c.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(Succeed())
+					parent.SetLabels(map[string]string{"observed": "true"})
+					g.Expect(c.Update(ctx, parent)).To(Succeed())
+					time.Sleep(watchDelay)
+					synctest.Wait()
+				}
+				parentRV := parent.GetResourceVersion()
+
+				scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 8}}
+				if tc.patch {
+					patch := client.MergeFrom(&autoscalingv1.Scale{})
+					g.Expect(c.SubResource("scale").Patch(ctx, parent, patch, client.WithSubResourceBody(scale))).To(Succeed())
+				} else {
+					g.Expect(c.SubResource("scale").Update(ctx, parent, client.WithSubResourceBody(scale))).To(Succeed())
+				}
+				g.Expect(parent.GetResourceVersion()).To(Equal(parentRV))
+				g.Expect(scale.GetResourceVersion()).NotTo(BeEmpty())
+
+				start := time.Now()
+				got := deployment.DeepCopy()
+				g.Expect(c.Get(ctx, client.ObjectKeyFromObject(got), got)).To(Succeed())
+				g.Expect(time.Since(start)).To(Equal(watchDelay), "the read should wait for the cache to observe the body's RV")
+				g.Expect(got.GetResourceVersion()).To(Equal(scale.GetResourceVersion()))
+				g.Expect(ptr.Deref(got.Spec.Replicas, 0)).To(Equal(int32(8)))
+			})
+		})
+	}
+}
+
+func TestConsistentFakeClientMetadataSubResourcePatchResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		gvk := appsv1.SchemeGroupVersion.WithKind("Deployment")
+		newMetadata := func() *metav1.PartialObjectMetadata {
+			obj := &metav1.PartialObjectMetadata{}
+			obj.SetGroupVersionKind(gvk)
+			obj.SetNamespace("default")
+			obj.SetName("test")
+			return obj
+		}
+		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "test-uid"}}
+
+		fc := newFakeCache()
+		baseClient := fake.NewClientBuilder().
+			WithGlobalResourceVersionCounter().
+			WithObjects(deployment).
+			WithInterceptorFuncs(fc.interceptorFuncs()).
+			Build()
+		upstream := &metadataPatchUpstream{
+			fakeConsistentClientUpstream: &fakeConsistentClientUpstream{Client: baseClient},
+			subResource: &metadataPatchSubResourceClient{
+				SubResourceClient: baseClient.SubResource("status"),
+				client:            baseClient,
+			},
+		}
+		c := client.NewConsistentClient(upstream, fc, func() writebarrier.WriteBarrier { return writebarrier.NewWriteBarrier() })
+		synctest.Wait() // wait for cache start to finish
+
+		// Register the metadata handler and make the body's stale RV its last observed RV.
+		parent := newMetadata()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(Succeed())
+		current := deployment.DeepCopy()
+		g.Expect(baseClient.Get(ctx, client.ObjectKeyFromObject(current), current)).To(Succeed())
+		current.SetLabels(map[string]string{"observed": "true"})
+		g.Expect(baseClient.Update(ctx, current)).To(Succeed())
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		staleRV := current.GetResourceVersion()
+		parent.SetResourceVersion(staleRV)
+		body := newMetadata()
+		body.SetResourceVersion(staleRV)
+		patch := client.RawPatch(types.MergePatchType, []byte(`{}`))
+		g.Expect(c.SubResource("status").Patch(ctx, parent, patch, client.WithSubResourceBody(body))).To(Succeed())
+		newRV := parent.GetResourceVersion()
+		g.Expect(newRV).NotTo(Equal(staleRV))
+		g.Expect(body.GetResourceVersion()).To(Equal(staleRV), "the metadata client should not write the response into the body")
+
+		start := time.Now()
+		updated := newMetadata()
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(updated), updated)).To(Succeed())
+		g.Expect(time.Since(start)).To(Equal(watchDelay), "the read should wait for the cache to observe the parent's RV")
+		g.Expect(updated.GetResourceVersion()).To(Equal(newRV))
+	})
+}
+
 func TestConsistentFakeClientDisableReadYourWritesConsistency(t *testing.T) {
 	t.Parallel()
 
@@ -572,6 +690,35 @@ func (u *fakeConsistentClientUpstream) DeleteWithResult(ctx context.Context, obj
 	return result, nil
 }
 
+type metadataPatchUpstream struct {
+	*fakeConsistentClientUpstream
+	subResource client.SubResourceClient
+}
+
+func (u *metadataPatchUpstream) SubResource(string) client.SubResourceClient {
+	return u.subResource
+}
+
+// metadataPatchSubResourceClient mimics metadataClient.PatchSubResource: the response is
+// decoded into the parent object and the supplied body is left untouched.
+type metadataPatchSubResourceClient struct {
+	client.SubResourceClient
+	client client.Client
+}
+
+func (c *metadataPatchSubResourceClient) Patch(ctx context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+	updated := &appsv1.Deployment{}
+	if err := c.client.Get(ctx, client.ObjectKeyFromObject(obj), updated); err != nil {
+		return err
+	}
+	updated.SetLabels(map[string]string{"patched": "true"})
+	if err := c.client.Update(ctx, updated); err != nil {
+		return err
+	}
+	obj.SetResourceVersion(updated.GetResourceVersion())
+	return nil
+}
+
 // fakeCache delivers events to eventhandlers from a client using interceptorFuncs
 // with a fixed deploy.
 type fakeCache struct {
@@ -664,13 +811,42 @@ func (c *fakeCache) interceptorFuncs() interceptor.Funcs {
 			return nil
 		},
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			updateOpts := (&client.SubResourceUpdateOptions{}).ApplyOptions(opts)
+			hasIndependentScaleBody := subResourceName == "scale" && updateOpts.SubResourceBody != nil
+			parentRV := obj.GetResourceVersion()
+			if hasIndependentScaleBody {
+				// Only the independent body is sent to the scale endpoint, not the parent's RV.
+				obj.SetResourceVersion("")
+			}
 			if err := cl.SubResource(subResourceName).Update(ctx, obj, opts...); err != nil {
 				return err
+			}
+			if hasIndependentScaleBody {
+				// The real client decodes the response into the body and leaves the parent untouched.
+				eventObj := obj.DeepCopyObject().(client.Object)
+				updateOpts.SubResourceBody.SetResourceVersion(eventObj.GetResourceVersion())
+				obj.SetResourceVersion(parentRV)
+				notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, eventObj) })
+				return nil
 			}
 			notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, obj) })
 			return nil
 		},
 		SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			patchOpts := (&client.SubResourcePatchOptions{}).ApplyOptions(opts)
+			if scale, isScale := patchOpts.SubResourceBody.(*autoscalingv1.Scale); subResourceName == "scale" && isScale {
+				// The fake client does not implement scale Patch; use Update to model the API server response.
+				parentRV := obj.GetResourceVersion()
+				obj.SetResourceVersion("")
+				if err := cl.SubResource(subResourceName).Update(ctx, obj, client.WithSubResourceBody(scale)); err != nil {
+					return err
+				}
+				eventObj := obj.DeepCopyObject().(client.Object)
+				scale.SetResourceVersion(eventObj.GetResourceVersion())
+				obj.SetResourceVersion(parentRV)
+				notify(func(h toolscache.ResourceEventHandler) { h.OnUpdate(nil, eventObj) })
+				return nil
+			}
 			if err := cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...); err != nil {
 				return err
 			}

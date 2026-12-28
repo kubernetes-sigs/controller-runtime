@@ -270,25 +270,41 @@ func (c *consistentClient) List(ctx context.Context, list ObjectList, opts ...Li
 }
 
 func (c *consistentClient) Create(ctx context.Context, obj Object, opts ...CreateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&CreateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&CreateOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
+		return c.upstream.Create(ctx, obj, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Create(ctx, obj, opts...)
 	})
 }
 
 func (c *consistentClient) Update(ctx context.Context, obj Object, opts ...UpdateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&UpdateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&UpdateOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
+		return c.upstream.Update(ctx, obj, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Update(ctx, obj, opts...)
 	})
 }
 
+func isDryRun(vals []string) bool {
+	return len(vals) == 1 && vals[0] == metav1.DryRunAll
+}
+
 func (c *consistentClient) Patch(ctx context.Context, obj Object, patch Patch, opts ...PatchOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&PatchOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&PatchOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
+		return c.upstream.Patch(ctx, obj, patch, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Patch(ctx, obj, patch, opts...)
 	})
 }
 
 func (c *consistentClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...ApplyOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&ApplyOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&ApplyOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) {
+		return c.upstream.Apply(ctx, obj, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Apply(ctx, obj, opts...)
 	})
 }
@@ -342,11 +358,7 @@ func writeTargetFor(obj any, scheme *runtime.Scheme) (gvkAndRepresentation, type
 	}
 }
 
-func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, disableConsistency bool, write func() error) error {
-	if disableConsistency {
-		return write()
-	}
-
+func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, write func() error) error {
 	gvkAndRepresentation, namespacedName, cacheObj, getResourceVersion, err := writeTargetFor(obj, c.upstream.Scheme())
 	if err != nil {
 		return err
@@ -402,7 +414,7 @@ func resourceVersionFromApplyConfiguration(obj applyConfiguration) (string, erro
 }
 
 func (c *consistentClient) Delete(ctx context.Context, obj Object, opts ...DeleteOption) error {
-	if (&DeleteOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency {
+	if o := (&DeleteOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
 		return c.upstream.Delete(ctx, obj, opts...)
 	}
 
@@ -504,7 +516,7 @@ func (c *consistentClient) SubResource(subResource string) SubResourceClient {
 }
 
 type consistentSubResourceClient struct {
-	writeAndRecordRV func(ctx context.Context, obj any, disableConsistency bool, write func() error) error
+	writeAndRecordRV func(ctx context.Context, obj any, write func() error) error
 	upstream         SubResourceClient
 }
 
@@ -520,19 +532,28 @@ func (c *consistentSubResourceClient) Create(ctx context.Context, obj, subResour
 }
 
 func (c *consistentSubResourceClient) Update(ctx context.Context, obj Object, opts ...SubResourceUpdateOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourceUpdateOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&SubResourceUpdateOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
+		return c.upstream.Update(ctx, obj, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Update(ctx, obj, opts...)
 	})
 }
 
 func (c *consistentSubResourceClient) Patch(ctx context.Context, obj Object, patch Patch, opts ...SubResourcePatchOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourcePatchOptions{}).ApplyOptions(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&SubResourcePatchOptions{}).ApplyOptions(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) || (o.Raw != nil && isDryRun(o.Raw.DryRun)) {
+		return c.upstream.Patch(ctx, obj, patch, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Patch(ctx, obj, patch, opts...)
 	})
 }
 
 func (c *consistentSubResourceClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...SubResourceApplyOption) error {
-	return c.writeAndRecordRV(ctx, obj, (&SubResourceApplyOptions{}).ApplyOpts(opts).DisableReadYourWritesConsistency, func() error {
+	if o := (&SubResourceApplyOptions{}).ApplyOpts(opts); o.DisableReadYourWritesConsistency || isDryRun(o.DryRun) {
+		return c.upstream.Apply(ctx, obj, opts...)
+	}
+	return c.writeAndRecordRV(ctx, obj, func() error {
 		return c.upstream.Apply(ctx, obj, opts...)
 	})
 }

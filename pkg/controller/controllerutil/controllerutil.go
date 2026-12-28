@@ -149,6 +149,9 @@ func RemoveOwnerReference(owner, object metav1.Object, scheme *runtime.Scheme) e
 	if !ok {
 		return fmt.Errorf("%T is not a runtime.Object, cannot call RemoveOwnerReference", owner)
 	}
+	if err := validateOwner(owner, object); err != nil {
+		return err
+	}
 	gvk, err := apiutil.GVKForObject(ro, scheme)
 	if err != nil {
 		return err
@@ -205,6 +208,9 @@ func RemoveControllerReference(owner, object metav1.Object, scheme *runtime.Sche
 	ro, ok := owner.(runtime.Object)
 	if !ok {
 		return fmt.Errorf("%T is not a runtime.Object, cannot call RemoveControllerReference", owner)
+	}
+	if err := validateOwner(owner, object); err != nil {
+		return err
 	}
 	gvk, err := apiutil.GVKForObject(ro, scheme)
 	if err != nil {

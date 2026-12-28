@@ -267,6 +267,48 @@ var _ = Describe("Controllerutil", func() {
 			Expect(controllerutil.RemoveControllerReference(dep, rs, scheme.Scheme)).ToNot(HaveOccurred())
 			Expect(rs.GetOwnerReferences()).To(BeEmpty())
 		})
+
+		It("should error when RemoveOwnerReference is called with an owner from another namespace", func() {
+			rs := &appsv1.ReplicaSet{Name: "foo", Namespace: "namespace1"}
+			dep := &extensionsv1beta1.Deployment{Name: "foo", Namespace: "namespace1", UID: "foo-uid"}
+			depOtherNs := &extensionsv1beta1.Deployment{Name: "foo", Namespace: "namespace2", UID: "foo-uid-2"}
+
+			Expect(controllerutil.SetOwnerReference(dep, rs, scheme.Scheme)).ToNot(HaveOccurred())
+			Expect(controllerutil.RemoveOwnerReference(depOtherNs, rs, scheme.Scheme)).To(HaveOccurred())
+			Expect(rs.GetOwnerReferences()).To(HaveLen(1))
+		})
+
+		It("should error when RemoveOwnerReference is called with a namespaced owner on a cluster-scoped object", func() {
+			pv := &corev1.PersistentVolume{
+				Name: "foo",
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "v1", Kind: "Pod", Name: "foo", UID: "foo-uid"},
+				},
+			}
+			pod := &corev1.Pod{Name: "foo", Namespace: "default", UID: "foo-uid"}
+
+			Expect(controllerutil.RemoveOwnerReference(pod, pv, scheme.Scheme)).To(HaveOccurred())
+			Expect(pv.GetOwnerReferences()).To(HaveLen(1))
+		})
+
+		It("should error when RemoveControllerReference is called with an owner from another namespace", func() {
+			rs := &appsv1.ReplicaSet{Name: "foo", Namespace: "namespace1"}
+			dep := &extensionsv1beta1.Deployment{Name: "foo", Namespace: "namespace1", UID: "foo-uid"}
+			depOtherNs := &extensionsv1beta1.Deployment{Name: "foo", Namespace: "namespace2", UID: "foo-uid-2"}
+
+			Expect(controllerutil.SetControllerReference(dep, rs, scheme.Scheme)).ToNot(HaveOccurred())
+			Expect(controllerutil.RemoveControllerReference(depOtherNs, rs, scheme.Scheme)).To(HaveOccurred())
+			Expect(rs.GetOwnerReferences()).To(HaveLen(1))
+		})
+
+		It("should remove the controller reference when the owner is cluster-scoped and the object is namespaced", func() {
+			ns := &corev1.Namespace{Name: "foo", UID: "foo-uid"}
+			rs := &appsv1.ReplicaSet{Name: "bar", Namespace: "foo"}
+
+			Expect(controllerutil.SetControllerReference(ns, rs, scheme.Scheme)).ToNot(HaveOccurred())
+			Expect(controllerutil.RemoveControllerReference(ns, rs, scheme.Scheme)).ToNot(HaveOccurred())
+			Expect(rs.GetOwnerReferences()).To(BeEmpty())
+		})
 	})
 
 	Describe("SetControllerReference", func() {

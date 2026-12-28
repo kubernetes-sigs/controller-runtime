@@ -21,6 +21,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/cache/cacheapi"
 	"sigs.k8s.io/controller-runtime/pkg/client/internal/writebarrier"
 )
@@ -52,6 +54,31 @@ func NewConsistentClient(
 	upstream UpstreamClient,
 	informers cacheapi.Informers,
 	newWriteBarrier func() writebarrier.WriteBarrier,
+	shouldBypassCache func(runtime.Object) (bool, error),
 ) Client {
-	return newConsistentClient(upstreamClientShim{upstream}, informers, newWriteBarrier, logr.Discard())
+	return newConsistentClient(upstreamClientShim{upstream}, informers, newWriteBarrier, shouldBypassCache, logr.Discard())
+}
+
+// NewCacheBypassFunc returns the cache bypass decision of a real base client configured
+// with the given cache settings.
+func NewCacheBypassFunc(
+	scheme *runtime.Scheme,
+	cache Reader,
+	disableFor []Object,
+	cacheUnstructured bool,
+) (func(runtime.Object) (bool, error), error) {
+	c := &client{
+		scheme:            scheme,
+		cache:             cache,
+		cacheUnstructured: cacheUnstructured,
+		uncachedGVKs:      make(map[schema.GroupVersionKind]struct{}, len(disableFor)),
+	}
+	for _, obj := range disableFor {
+		gvk, err := c.GroupVersionKindFor(obj)
+		if err != nil {
+			return nil, err
+		}
+		c.uncachedGVKs[gvk] = struct{}{}
+	}
+	return c.shouldBypassCache, nil
 }

@@ -166,6 +166,41 @@ var _ = Describe("Webhook Server", func() {
 		})
 	})
 
+	It("should not cancel in-flight requests when shutting down", func() {
+		requestReceived := make(chan struct{})
+		finishRequest := make(chan struct{})
+		server.Register("/somepath", http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+			close(requestReceived)
+			<-finishRequest
+			if err := req.Context().Err(); err != nil {
+				http.Error(resp, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			(&testHandler{}).ServeHTTP(resp, req)
+		}))
+		doneCh := startServer()
+
+		respBody := make(chan string, 1)
+		go func() {
+			defer GinkgoRecover()
+			resp, err := client.Get(fmt.Sprintf("https://%s/somepath", testHostPort))
+			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred())
+			respBody <- string(body)
+		}()
+		Eventually(requestReceived, "4s").Should(BeClosed())
+
+		ctxCancel()
+		// New connections are refused once the graceful shutdown has started.
+		Eventually(func() error { return server.StartedChecker()(nil) }, "4s").ShouldNot(Succeed())
+		close(finishRequest)
+
+		Eventually(respBody, "4s").Should(Receive(Equal("gadzooks!")))
+		Eventually(doneCh, "4s").Should(BeClosed())
+	})
+
 	It("should respect passed in TLS configurations", func() {
 		var finalCfg *tls.Config
 		tlsCfgFunc := func(cfg *tls.Config) {

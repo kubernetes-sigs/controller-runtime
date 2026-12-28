@@ -24,6 +24,14 @@ package conversion
 import "k8s.io/apimachinery/pkg/runtime"
 
 // Convertible defines capability of a type to convertible i.e. it can be converted to/from a hub type.
+//
+// ConvertTo and ConvertFrom do not guarantee a deep copy: the converted object
+// may share memory (pointers, maps, slices) with the source object.
+// Implementations should not deep-copy, as that causes unnecessary
+// allocations. Callers that mutate the source or the converted object after a
+// conversion must deep-copy one of them first. The conversion webhook handler
+// under pkg/webhook/conversion never uses the source object again after a
+// conversion.
 type Convertible interface {
 	runtime.Object
 	ConvertTo(dst Hub) error

@@ -24,9 +24,11 @@ import (
 )
 
 // New returns a new server with sane defaults.
+// Requests inherit the values of ctx but not its cancellation, because ctx is usually
+// also what triggers the graceful shutdown, which has to let in-flight requests finish.
 func New(ctx context.Context, handler http.Handler) *http.Server {
 	return &http.Server{
-		BaseContext:       func(_ net.Listener) context.Context { return ctx },
+		BaseContext:       func(_ net.Listener) context.Context { return context.WithoutCancel(ctx) },
 		Handler:           handler,
 		MaxHeaderBytes:    1 << 20,
 		IdleTimeout:       120 * time.Second, // slightly larger than client's (such as kube-apiserver or http.DefaultTransport) 90s keep-alive timeout

@@ -104,7 +104,7 @@ func TestWriteTargetFor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 
-			target, key, cacheObj, getRV, err := writeTargetFor(tc.obj, clientgoscheme.Scheme)
+			target, key, cacheObj, getMetadata, err := writeTargetFor(tc.obj, clientgoscheme.Scheme)
 			if tc.expectErr {
 				g.Expect(err).To(HaveOccurred())
 				return
@@ -114,9 +114,9 @@ func TestWriteTargetFor(t *testing.T) {
 			g.Expect(key).To(Equal(types.NamespacedName{Namespace: namespace, Name: name}))
 			g.Expect(cacheObj).NotTo(BeNil())
 
-			actualRV, err := getRV()
+			actualMeta, err := getMetadata()
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(actualRV).To(Equal(rv))
+			g.Expect(actualMeta.resourceVersion).To(Equal(rv))
 		})
 	}
 }

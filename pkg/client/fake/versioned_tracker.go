@@ -267,6 +267,12 @@ func (t versionedTracker) updateObject(
 			if err := copyFrom(oldObject, obj); err != nil {
 				return nil, false, fmt.Errorf("failed to restore non-status fields: %w", err)
 			}
+			// copyFrom replaced obj's content with the stored object's, which has no
+			// apiVersion and kind when it was stored typed without them. Restore the
+			// GVK so unstructured objects can be converted back to their typed form.
+			if _, isUnstructured := obj.(runtime.Unstructured); isUnstructured {
+				obj.GetObjectKind().SetGroupVersionKind(gvk)
+			}
 			accessor.SetResourceVersion(passedRV)
 			accessor.SetManagedFields(passedManagedFields)
 		} else { // copy status from original object

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -31,7 +32,6 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
@@ -740,25 +740,15 @@ type fakeConsistentClientUpstream struct {
 	client.Client
 }
 
-func (u *fakeConsistentClientUpstream) DeleteWithResult(ctx context.Context, obj client.Object, opts ...client.DeleteOption) (*unstructured.Unstructured, error) {
-	if err := u.Delete(ctx, obj, opts...); err != nil {
+func (u *fakeConsistentClientUpstream) DeleteWithResult(ctx context.Context, obj client.Object, opts ...client.DeleteOption) (runtime.Object, error) {
+	remaining := obj.DeepCopyObject().(client.Object)
+	if err := u.Delete(ctx, remaining, append(opts, client.ReturnRemainingObject)...); err != nil {
 		return nil, err
 	}
-
-	gvk, err := u.GroupVersionKindFor(obj)
-	if err != nil {
-		return nil, err
+	if reflect.DeepEqual(remaining, obj) {
+		return &metav1.Status{}, nil
 	}
-	result := &unstructured.Unstructured{}
-	result.SetGroupVersionKind(gvk)
-	if err := u.Get(ctx, client.ObjectKeyFromObject(obj), result); err != nil {
-		if apierrors.IsNotFound(err) {
-			return &unstructured.Unstructured{}, nil
-		}
-		return nil, err
-	}
-
-	return result, nil
+	return remaining, nil
 }
 
 // fakeCache delivers events to eventhandlers from a client using interceptorFuncs

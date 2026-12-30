@@ -760,6 +760,11 @@ func (c *fakeClient) DeleteAllOf(ctx context.Context, obj client.Object, opts ..
 	dcOptions := client.DeleteAllOfOptions{}
 	dcOptions.ApplyOptions(opts)
 
+	// Fake field selectors come from user indexes, not the fields the API server supports here.
+	if dcOptions.FieldSelector != nil && !dcOptions.FieldSelector.Empty() {
+		return fmt.Errorf("field selectors are not supported by DeleteAllOf in the fake client, got %q", dcOptions.FieldSelector)
+	}
+
 	if slices.Contains(dcOptions.DryRun, metav1.DryRunAll) {
 		return nil
 	}

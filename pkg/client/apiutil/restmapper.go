@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -53,18 +54,23 @@ func NewDynamicRESTMapper(cfg *rest.Config, httpClient *http.Client) (RESTMapper
 		return nil, err
 	}
 
-	return legacyrestmapper.Wrap(&mapper{
-		mapper:      restmapper.NewDiscoveryRESTMapperWithContext([]*restmapper.APIGroupResources{}),
+	m := &mapper{
 		client:      client,
 		knownGroups: map[string]*restmapper.APIGroupResources{},
 		apiGroups:   map[string]*metav1.APIGroup{},
-	}), nil
+	}
+	m.setMapper(restmapper.NewDiscoveryRESTMapperWithContext([]*restmapper.APIGroupResources{}))
+
+	return legacyrestmapper.Wrap(m), nil
 }
 
 // mapper is a meta.RESTMapperWithContext that will lazily query the provided
 // client for discovery information to do REST mappings.
 type mapper struct {
-	mapper      meta.RESTMapperWithContext
+	// mapper is replaced on every reload. Lookups read it with loadMapper
+	// first, so they don't wait for a reload that holds mu while it sends
+	// discovery requests.
+	mapper      atomic.Pointer[meta.RESTMapperWithContext]
 	client      discovery.AggregatedDiscoveryInterfaceWithContext
 	knownGroups map[string]*restmapper.APIGroupResources
 	apiGroups   map[string]*metav1.APIGroup
@@ -72,13 +78,16 @@ type mapper struct {
 	initialDiscoveryDone bool
 
 	// mutex to provide thread-safe mapper reloading.
-	// It protects all fields in the mapper as well as methods
+	// It protects all other fields in the mapper as well as methods
 	// that have the `Locked` suffix.
 	mu sync.RWMutex
 }
 
 // KindForWithContext implements meta.RESTMapperWithContext.KindForWithContext.
 func (m *mapper) KindForWithContext(ctx context.Context, resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	if res, err := m.loadMapper().KindForWithContext(ctx, resource); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().KindForWithContext(ctx, resource)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, resource.Group, resource.Version); err != nil {
@@ -92,6 +101,9 @@ func (m *mapper) KindForWithContext(ctx context.Context, resource schema.GroupVe
 
 // KindsForWithContext implements meta.RESTMapperWithContext.KindsForWithContext.
 func (m *mapper) KindsForWithContext(ctx context.Context, resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	if res, err := m.loadMapper().KindsForWithContext(ctx, resource); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().KindsForWithContext(ctx, resource)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, resource.Group, resource.Version); err != nil {
@@ -105,6 +117,9 @@ func (m *mapper) KindsForWithContext(ctx context.Context, resource schema.GroupV
 
 // ResourceForWithContext implements meta.RESTMapperWithContext.ResourceForWithContext.
 func (m *mapper) ResourceForWithContext(ctx context.Context, input schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	if res, err := m.loadMapper().ResourceForWithContext(ctx, input); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().ResourceForWithContext(ctx, input)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, input.Group, input.Version); err != nil {
@@ -118,6 +133,9 @@ func (m *mapper) ResourceForWithContext(ctx context.Context, input schema.GroupV
 
 // ResourcesForWithContext implements meta.RESTMapperWithContext.ResourcesForWithContext.
 func (m *mapper) ResourcesForWithContext(ctx context.Context, input schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	if res, err := m.loadMapper().ResourcesForWithContext(ctx, input); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().ResourcesForWithContext(ctx, input)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, input.Group, input.Version); err != nil {
@@ -131,6 +149,9 @@ func (m *mapper) ResourcesForWithContext(ctx context.Context, input schema.Group
 
 // RESTMappingWithContext implements meta.RESTMapperWithContext.RESTMappingWithContext.
 func (m *mapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if res, err := m.loadMapper().RESTMappingWithContext(ctx, gk, versions...); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().RESTMappingWithContext(ctx, gk, versions...)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, gk.Group, versions...); err != nil {
@@ -144,6 +165,9 @@ func (m *mapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind
 
 // RESTMappingsWithContext implements meta.RESTMapperWithContext.RESTMappingsWithContext.
 func (m *mapper) RESTMappingsWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
+	if res, err := m.loadMapper().RESTMappingsWithContext(ctx, gk, versions...); !meta.IsNoMatchError(err) {
+		return res, err
+	}
 	res, err := m.getMapper().RESTMappingsWithContext(ctx, gk, versions...)
 	if meta.IsNoMatchError(err) {
 		if err := m.addKnownGroupAndReload(ctx, gk.Group, versions...); err != nil {
@@ -160,10 +184,23 @@ func (m *mapper) ResourceSingularizerWithContext(ctx context.Context, resource s
 	return m.getMapper().ResourceSingularizerWithContext(ctx, resource)
 }
 
+// loadMapper returns the current mapper without waiting for a running reload.
+func (m *mapper) loadMapper() meta.RESTMapperWithContext {
+	return *m.mapper.Load()
+}
+
+// getMapper returns the current mapper once no reload is running. A lookup
+// that misses calls it before it reloads, so lookups that miss while another
+// lookup is loading the same group use that result instead of fetching the
+// group again.
 func (m *mapper) getMapper() meta.RESTMapperWithContext {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.mapper
+	return m.loadMapper()
+}
+
+func (m *mapper) setMapper(restMapper meta.RESTMapperWithContext) {
+	m.mapper.Store(&restMapper)
 }
 
 // addKnownGroupAndReload reloads the mapper with updated information about missing API group.
@@ -280,7 +317,7 @@ func (m *mapper) addGroupVersionResourcesToCacheAndReloadLocked(gvr map[schema.G
 		updatedGroupResources = append(updatedGroupResources, agr)
 	}
 
-	m.mapper = restmapper.NewDiscoveryRESTMapperWithContext(updatedGroupResources)
+	m.setMapper(restmapper.NewDiscoveryRESTMapperWithContext(updatedGroupResources))
 }
 
 // findAPIGroupByNameAndMaybeAggregatedDiscoveryLocked tries to find the passed apiGroup.

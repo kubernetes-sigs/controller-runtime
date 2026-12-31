@@ -719,6 +719,27 @@ func (c *fakeClient) Delete(ctx context.Context, obj client.Object, opts ...clie
 
 	c.trackerWriteLock.Lock()
 	defer c.trackerWriteLock.Unlock()
+	// Check the UID and ResourceVersion if those Preconditions were specified.
+	if delOptions.Preconditions != nil && delOptions.Preconditions.UID != nil {
+		name := accessor.GetName()
+		dbObj, err := c.tracker.Get(gvr, accessor.GetNamespace(), name)
+		if err != nil {
+			return err
+		}
+		oldAccessor, err := meta.Accessor(dbObj)
+		if err != nil {
+			return err
+		}
+		actualUID := oldAccessor.GetUID()
+		expectUID := *delOptions.Preconditions.UID
+		if actualUID != expectUID {
+			msg := fmt.Sprintf(
+				"the UID in the precondition (%s) does not match the UID in record (%s). "+
+					"The object might have been deleted and then recreated",
+				expectUID, actualUID)
+			return apierrors.NewConflict(gvr.GroupResource(), name, errors.New(msg))
+		}
+	}
 	// Check the ResourceVersion if that Precondition was specified.
 	if delOptions.Preconditions != nil && delOptions.Preconditions.ResourceVersion != nil {
 		name := accessor.GetName()
